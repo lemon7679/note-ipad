@@ -57,6 +57,11 @@ final class CanvasViewController: UIViewController, UIScrollViewDelegate, Canvas
     private var pageFrames: [CGRect] = []
     private var pageViews: [UUID: PageView] = [:]
     private var layoutScale: CGFloat = 1
+    /// What `layoutScale` would be for an A4 page on this screen.
+    private var referenceScale: CGFloat = 1
+    /// Zoom limit for this notebook: 5× for A4-sized pages, more for bigger pages.
+    private var maxZoom: CGFloat = CanvasViewController.baseMaxZoom
+    static let baseMaxZoom: CGFloat = 5
     private var lastLayoutSize: CGSize = .zero
     /// The layout the pages were last arranged in (vertical scroll or sideways pages).
     private var layoutMode: PageLayout = .vertical
@@ -101,7 +106,7 @@ final class CanvasViewController: UIViewController, UIScrollViewDelegate, Canvas
         scrollView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         scrollView.delegate = self
         scrollView.minimumZoomScale = 0.5
-        scrollView.maximumZoomScale = 5
+        scrollView.maximumZoomScale = Self.baseMaxZoom
         scrollView.delaysContentTouches = false
         scrollView.canCancelContentTouches = true
         scrollView.contentInsetAdjustmentBehavior = .never
@@ -241,8 +246,11 @@ final class CanvasViewController: UIViewController, UIScrollViewDelegate, Canvas
                               width: w.rounded(), height: h.rounded())
             }
             contentSize = CGSize(width: width * CGFloat(max(pageFrames.count, 1)), height: height)
+            let a4 = PageSizePreset.a4.size
+            referenceScale = min((width - margin * 2) / CGFloat(a4.width), (height - 32) / CGFloat(a4.height))
         } else {
             layoutScale = max((width - margin * 2) / maxPageWidth, 0.1)
+            referenceScale = (width - margin * 2) / CGFloat(PageSizePreset.a4.size.width)
             var y: CGFloat = 24
             pageFrames = model.document.pages.map { page in
                 let w = CGFloat(page.size.width) * layoutScale, h = CGFloat(page.size.height) * layoutScale
@@ -252,6 +260,9 @@ final class CanvasViewController: UIViewController, UIScrollViewDelegate, Canvas
             }
             contentSize = CGSize(width: width, height: y + 80)
         }
+        // A big page is drawn smaller to fit the screen; let it zoom in as far (on screen) as an A4 page can.
+        maxZoom = Self.baseMaxZoom * max(1, referenceScale / layoutScale)
+        scrollView.maximumZoomScale = maxZoom
         let zoom = scrollView.zoomScale
         contentView.bounds = CGRect(origin: .zero, size: contentSize)
         contentView.center = CGPoint(x: contentSize.width * zoom / 2, y: contentSize.height * zoom / 2)
@@ -349,9 +360,9 @@ final class CanvasViewController: UIViewController, UIScrollViewDelegate, Canvas
 
     /// Zoom levels tiles are rendered at (about 1.26× apart, ≥ the zoom): a small pinch keeps
     /// the current tiles (scaled a little) instead of re-rendering every one.
-    static func renderLevel(_ zoom: CGFloat) -> CGFloat {
+    static func renderLevel(_ zoom: CGFloat, max maxZoom: CGFloat = baseMaxZoom) -> CGFloat {
         let steps = ceil(3 * log2(max(zoom, 0.01)) - 0.05)
-        return min(max(pow(2, steps / 3), 0.5), 5)
+        return min(max(pow(2, steps / 3), 0.5), maxZoom)
     }
 
     // MARK: Scroll view
@@ -431,7 +442,7 @@ final class CanvasViewController: UIViewController, UIScrollViewDelegate, Canvas
     }
 
     func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
-        renderZoom = Self.renderLevel(scale)
+        renderZoom = Self.renderLevel(scale, max: maxZoom)
         for pv in pageViews.values { pv.zoomChanged(scale) }
         updateVisiblePages()
         if let selection, let pv = pageViews[selection.pageID] { pv.showSelection(selection.bounds, zoom: scale) }
