@@ -292,6 +292,8 @@ struct FloatingHeader<Trailing: View>: View {
     let documentID: String
     let title: String
     let symbol: String
+    /// Notebooks: "메뉴 숨기기" in the window menu (the grab bar on the top edge then moves the window).
+    var hideMenus: (() -> Void)? = nil
     @ViewBuilder var trailing: Trailing
     @EnvironmentObject private var app: AppModel
     @Environment(\.floatingWindowMover) private var mover
@@ -326,6 +328,12 @@ struct FloatingHeader<Trailing: View>: View {
                 }
                 Button { app.requestDocument(.floating) } label: {
                     Label("떠 있는 창 하나 더 열기", systemImage: "macwindow.badge.plus")
+                }
+                if let hideMenus {
+                    Divider()
+                    Button(action: hideMenus) {
+                        Label("메뉴 숨기기", systemImage: "arrow.up.left.and.arrow.down.right")
+                    }
                 }
             } label: {
                 Image(systemName: "ellipsis.circle").font(.system(size: 18))

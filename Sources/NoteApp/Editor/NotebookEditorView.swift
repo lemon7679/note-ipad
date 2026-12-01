@@ -46,6 +46,7 @@ struct NotebookEditorView: View {
     var role: PaneRole = .single
     @EnvironmentObject private var app: AppModel
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.floatingWindowMover) private var floatingMover
     @State private var showPenSettings = false
     @State private var showPanel = false
     @State private var showPaper = false
@@ -69,7 +70,8 @@ struct NotebookEditorView: View {
             if !menusHidden {
                 Group {
                     if role == .floating {
-                        FloatingHeader(documentID: model.documentID, title: model.title, symbol: "book.closed") {
+                        FloatingHeader(documentID: model.documentID, title: model.title, symbol: "book.closed",
+                                       hideMenus: { setMenusHidden(true) }) {
                             IconButton(systemName: "arrow.uturn.backward", label: "실행 취소", isEnabled: model.canUndo) {
                                 model.undo()
                             }
@@ -96,9 +98,10 @@ struct NotebookEditorView: View {
                 }
                 ZStack(alignment: .bottom) {
                     CanvasView(model: model, settings: app.settings)
-                        .ignoresSafeArea(edges: menusHidden ? .all : .bottom)
+                        .ignoresSafeArea(edges: hidesSystemBars ? .all : .bottom)
                     if menusHidden {
                         showMenusButton
+                        if role == .floating { floatingGrabBar }
                     } else {
                         bottomOverlay
                     }
@@ -155,19 +158,20 @@ struct NotebookEditorView: View {
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { model.save() }
         }
-        .onChange(of: role) { _, role in
-            if role != .single && menusHidden { setMenusHidden(false) }
-        }
         .onGeometryChange(for: Bool.self) { $0.size.width < 640 } action: { narrow in
             // Becoming narrow hides the page list once; the button brings it back.
             if narrow && compact != true { model.showsSidebar = false }
             compact = narrow
         }
-        .statusBarHidden(menusHidden)
-        .persistentSystemOverlays(menusHidden ? .hidden : .automatic)
+        .statusBarHidden(hidesSystemBars)
+        .persistentSystemOverlays(hidesSystemBars ? .hidden : .automatic)
     }
 
     // MARK: Full screen (menus hidden)
+
+    /// Alone on the screen, hiding the menus also hides the status bar and home indicator.
+    /// Half of the split screen or a floating window only hides its own menus.
+    private var hidesSystemBars: Bool { menusHidden && role == .single }
 
     private func setMenusHidden(_ hidden: Bool) {
         if hidden { showPenSettings = false }
@@ -193,6 +197,27 @@ struct NotebookEditorView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
         .transition(.opacity)
         .accessibilityLabel("메뉴 보이기")
+    }
+
+    /// A floating window without its title bar: a short grey bar in the middle of the top edge
+    /// (like a floating app on Android) moves the window. The touch area is a little larger than
+    /// the bar but small enough to leave the page free for writing.
+    private var floatingGrabBar: some View {
+        Capsule()
+            .fill(Color(white: 0.6))
+            .frame(width: 44, height: 5)
+            .frame(width: 96, height: 24)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 2, coordinateSpace: .named(WorkspaceView.space))
+                    .onChanged { floatingMover?.changed($0.translation) }
+                    .onEnded { floatingMover?.ended($0.translation) }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .transition(.opacity)
+            .accessibilityElement()
+            .accessibilityLabel("창 옮기기")
+            .accessibilityHint("끌어서 창을 옮깁니다")
     }
 
     // MARK: Top bar (design: 52 pt, white)
@@ -248,9 +273,7 @@ struct NotebookEditorView: View {
                     model.toggleBookmark(at: model.currentPageIndex)
                 }
                 IconButton(systemName: "magnifyingglass", label: "검색과 목차") { showPanel = true }
-                if role == .single {
-                    IconButton(systemName: "arrow.up.left.and.arrow.down.right", label: "메뉴 숨기기") { setMenusHidden(true) }
-                }
+                IconButton(systemName: "arrow.up.left.and.arrow.down.right", label: "메뉴 숨기기") { setMenusHidden(true) }
             }
 
             Spacer(minLength: 8)
@@ -322,10 +345,9 @@ struct NotebookEditorView: View {
                         NotificationCenter.default.post(name: .canvasPaste, object: model)
                     } label: { Label("붙여넣기", systemImage: "doc.on.clipboard") }
                 }
-                if role == .single {
-                    Button { setMenusHidden(true) } label: {
-                        Label("메뉴 숨기기 (전체 화면)", systemImage: "arrow.up.left.and.arrow.down.right")
-                    }
+                Button { setMenusHidden(true) } label: {
+                    Label(role == .single ? "메뉴 숨기기 (전체 화면)" : "메뉴 숨기기",
+                          systemImage: "arrow.up.left.and.arrow.down.right")
                 }
                 Toggle(isOn: Binding(get: { app.settings.pageLayout == .horizontal },
                                      set: { app.settings.pageLayout = $0 ? .horizontal : .vertical })) {
