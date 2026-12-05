@@ -239,7 +239,7 @@ final class CanvasViewController: UIViewController, UIScrollViewDelegate, Canvas
             // One page per screen-sized slot, side by side; each page fits its slot whole.
             let height = max(scrollView.bounds.height, 1)
             let maxPageHeight = CGFloat(model.document.pages.map(\.size.height).max() ?? 842)
-            layoutScale = max(min((width - margin * 2) / maxPageWidth, (height - 32) / maxPageHeight), 0.1)
+            layoutScale = max(min((width - margin * 2) / maxPageWidth, (height - 32) / maxPageHeight), 0.01)
             pageFrames = model.document.pages.enumerated().map { index, page in
                 let w = CGFloat(page.size.width) * layoutScale, h = CGFloat(page.size.height) * layoutScale
                 return CGRect(x: (CGFloat(index) * width + (width - w) / 2).rounded(), y: ((height - h) / 2).rounded(),
@@ -249,7 +249,7 @@ final class CanvasViewController: UIViewController, UIScrollViewDelegate, Canvas
             let a4 = PageSizePreset.a4.size
             referenceScale = min((width - margin * 2) / CGFloat(a4.width), (height - 32) / CGFloat(a4.height))
         } else {
-            layoutScale = max((width - margin * 2) / maxPageWidth, 0.1)
+            layoutScale = max((width - margin * 2) / maxPageWidth, 0.01)
             referenceScale = (width - margin * 2) / CGFloat(PageSizePreset.a4.size.width)
             var y: CGFloat = 24
             pageFrames = model.document.pages.map { page in

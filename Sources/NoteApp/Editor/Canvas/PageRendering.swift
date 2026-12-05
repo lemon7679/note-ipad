@@ -274,10 +274,19 @@ enum PageImageRenderer {
         }
     }
 
-    private static func image(page: NotebookPage, pdf: CGPDFDocument?, package: NotebookPackage?, pixelWidth: Int,
+    /// Whole-page images stay under this many pixels (about 96 MB) and this side length, so a very
+    /// big or very long page (custom sizes go up to 5 m) gives a smaller image instead of running
+    /// out of memory.
+    static let maxImagePixels: CGFloat = 24_000_000
+    static let maxImageSide: CGFloat = 16_384
+
+    private static func image(page: NotebookPage, pdf: CGPDFDocument?, package: NotebookPackage?, pixelWidth requested: Int,
                               drawInk: (UnsafeMutableRawPointer, Int, Int, Int, Float) -> Void) -> CGImage? {
-        let scale = CGFloat(pixelWidth) / CGFloat(page.size.width)
-        let pixelHeight = Int((CGFloat(page.size.height) * scale).rounded())
+        let pageW = max(CGFloat(page.size.width), 1), pageH = max(CGFloat(page.size.height), 1)
+        let scale = min(CGFloat(max(requested, 1)) / pageW, maxImageSide / pageW, maxImageSide / pageH,
+                        (maxImagePixels / (pageW * pageH)).squareRoot())
+        let pixelWidth = max(Int((pageW * scale).rounded()), 1)
+        let pixelHeight = max(Int((pageH * scale).rounded()), 1)
         guard let ctx = Bitmaps.context(width: pixelWidth, height: pixelHeight) else { return nil }
         let pdfPage = page.background.pdfPageIndex.flatMap { pdf?.page(at: $0 + 1) }
         drawBackground(page: page, pdfPage: pdfPage, in: ctx, pixelWidth: pixelWidth, pixelHeight: pixelHeight,
