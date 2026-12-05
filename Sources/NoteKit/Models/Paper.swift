@@ -118,9 +118,9 @@ public struct PageSize: Codable, Equatable, Hashable, Sendable {
     public var landscape: PageSize { PageSize(width: max(width, height), height: min(width, height)) }
     public var portrait: PageSize { PageSize(width: min(width, height), height: max(width, height)) }
 
-    /// Allowed side length of a custom page, in millimeters. 5080 mm (200 in, 14400 pt) is the
-    /// largest page a PDF can hold, so every custom page still exports as PDF.
-    public static let customRangeMM: ClosedRange<Double> = 50...5080
+    /// Allowed side length of a custom page, in millimeters. 5000 mm stays inside the largest
+    /// page a PDF can hold (5080 mm, 200 in), so every custom page still exports as PDF.
+    public static let customRangeMM: ClosedRange<Double> = 50...5000
 
     /// A custom page size from millimeters, each side clamped to `customRangeMM`.
     public static func millimeters(width: Double, height: Double) -> PageSize {
