@@ -114,6 +114,35 @@ NAS 계정:  Application Support/Note/Mirrors/<계정 ID>/   ⇄  NAS의 노트 
 - 안전장치: 기록에 있던 NAS 항목이 5개 이상인데 NAS가 비어 보이면 중단, NAS 폴더가 사라졌으면 중단,
   로컬 미러가 통째로 비었으면 NAS를 지우지 않고 처음부터 다시 받음.
 
+### 빠른 동기화 — 변경 기록(change feed)
+
+NAS(File Station · WebDAV · SMB)는 변경을 밀어 주지 못하므로, 기기들이 NAS에 변경 기록을 남깁니다.
+
+```
+<노트 폴더>/.note-sync/<기기 ID>.json     기기마다 하나, 그 기기가 NAS에서 바꾼 경로 목록
+{ "format": 1, "device": "…", "name": "iPad", "seq": 42, "first": 1,
+  "entries": [ { "s": 41, "p": "/강의/선형대수.inknote/pages/….ink" }, … ] }
+```
+
+- 기기는 올리기 · 폴더 만들기 · 지우기를 할 때마다 경로를 자기 기록에 적고(경로당 최신 1건, 최대 1000건),
+  동기화가 끝날 때 파일을 올립니다. `first`는 "이 번호부터는 빠짐없이 있다"는 표시입니다.
+- **빠른 동기화**(`SyncMode.quick`): `.note-sync` 목록 1회 → 서명이 바뀐 기록만 내려받아 마지막으로 읽은 번호
+  이후의 경로를 모음 → 그 경로만 NAS에서 확인(한 폴더에 3개 이상이면 목록 1회) → 상태 파일의 **NAS 스냅숏**을
+  고쳐 `SyncPlanner`에 넘깁니다. 규칙(3-way)은 전체 동기화와 완전히 같습니다.
+- **전체 동기화**(`SyncMode.full`): NAS 폴더 전체를 나열(폴더 4개씩 동시에)하고 스냅숏을 새로 만듭니다.
+  스냅숏이 없을 때(첫 동기화, 이전 버전에서 업데이트), 기록이 끊겼을 때(1000건 초과, 읽을 수 없음)는 자동으로 전체.
+- 앱 밖에서 NAS를 고친 것은 기록에 없습니다. 그래서 빠른 동기화는 NAS에 **덮어쓰거나 지우기 전에** 그 경로가
+  스냅숏과 같은지 확인하고(새 폴더 안은 생략), 다르면 전체 동기화로 바꿉니다. 또 자동 동기화는 한 시간에 한 번
+  전체 동기화를 이어서 합니다(`AppModel.fullScanInterval`). "지금 동기화"와 당겨서 새로 고침은 항상 전체.
+- 형식은 Android 앱과 같습니다. 쓰기 권한이 없는 NAS에서는 기록을 못 남기므로 다른 기기는 전체 동기화에 의존합니다.
+
+### 백그라운드 동기화
+
+- 앱이 켜져 있을 때: 실행 · 복귀, NAS 보관함을 열 때, 편집 3초 뒤, 1분마다(빠른 동기화).
+- 백그라운드로 갈 때: `beginBackgroundTask`로 남은 편집을 올리고 `BackgroundSync.schedule()`.
+- `BGAppRefreshTask`(짧게, 빠른 동기화만)와 `BGProcessingTask`(네트워크 필요, 전체 동기화까지) —
+  Info.plist의 `UIBackgroundModes`(fetch, processing)와 `BGTaskSchedulerPermittedIdentifiers`. 실행 시점은 iPadOS가 정합니다.
+
 ### NAS 클라이언트
 
 | | Synology (File Station) | WebDAV | 파일 앱(SMB 등) |
