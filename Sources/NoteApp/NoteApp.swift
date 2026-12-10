@@ -4,7 +4,11 @@ import SwiftUI
 
 @main
 struct NoteMainApp: App {
-    @StateObject private var app = AppModel()
+    @StateObject private var app = AppModel.shared
+
+    init() {
+        BackgroundSync.register(AppModel.shared)
+    }
 
     var body: some Scene {
         WindowGroup {

@@ -92,6 +92,18 @@
         <true/>
     </dict>
 
+    <!-- Background sync (BackgroundSync.swift): a short refresh and a longer processing task. -->
+    <key>UIBackgroundModes</key>
+    <array>
+        <string>fetch</string>
+        <string>processing</string>
+    </array>
+    <key>BGTaskSchedulerPermittedIdentifiers</key>
+    <array>
+        <string>com.lemon7679.note.sync.refresh</string>
+        <string>com.lemon7679.note.sync.processing</string>
+    </array>
+
     <key>ITSAppUsesNonExemptEncryption</key>
     <false/>
 </dict>

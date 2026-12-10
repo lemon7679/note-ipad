@@ -118,17 +118,7 @@ public final class WebDAVClient: RemoteFileSystem, @unchecked Sendable {
                 depthInfinitySupported = false
             }
         }
-        var out: [RemoteItem] = []
-        var queue = [dir]
-        while !queue.isEmpty {
-            try Task.checkCancellation()
-            let next = queue.removeFirst()
-            for item in try await list(next) {
-                out.append(item)
-                if item.isDirectory { queue.append(item.path) }
-            }
-        }
-        return out
+        return try await listTree(dir)
     }
 
     public func stat(_ path: String) async throws -> RemoteItem? {

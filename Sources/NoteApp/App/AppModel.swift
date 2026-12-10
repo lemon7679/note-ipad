@@ -8,6 +8,12 @@ import UIKit
 /// recents and the open documents (the workspace: split panes and floating windows).
 @MainActor
 final class AppModel: ObservableObject {
+    /// The one model of the process (the scenes and the background tasks share it).
+    static let shared = AppModel()
+    /// An automatic sync lists the whole NAS folder at most this often; in between it
+    /// follows the change feed (see `SyncMode`).
+    static let fullScanInterval: TimeInterval = 60 * 60
+
     @Published private(set) var accounts: [NASAccount] = []
     @Published private(set) var syncStatus: [UUID: AccountSyncStatus] = [:]
     @Published private(set) var conflicts: [UUID: [SyncConflict]] = [:]
@@ -508,8 +514,31 @@ final class AppModel: ObservableObject {
 
     var totalConflicts: Int { conflicts.values.reduce(0) { $0 + $1.count } }
 
-    func syncAll(manual: Bool = false) {
-        for account in accounts { sync(account.id, manual: manual) }
+    func syncAll(manual: Bool = false, catchUp: Bool = true) {
+        for account in accounts { sync(account.id, manual: manual, catchUp: catchUp) }
+    }
+
+    /// Background tasks: syncs every account and returns when all are done.
+    /// False when a sync ended in an error or was cut short.
+    func syncAllAndWait(catchUp: Bool) async -> Bool {
+        syncAll(catchUp: catchUp)
+        for task in Array(syncTasks.values) { await task.value }
+        return !accounts.contains { account in
+            if case .error = status(account.id).phase { return true }
+            return false
+        }
+    }
+
+    /// The system is taking the background time back.
+    func cancelRunningSyncs() {
+        for task in syncTasks.values { task.cancel() }
+    }
+
+    /// The user opened `source`: look for news unless that just happened.
+    func opened(_ source: LibrarySource) {
+        guard let id = source.accountID else { return }
+        if let last = status(id).lastSync, Date().timeIntervalSince(last) < 15 { return }
+        sync(id)
     }
 
     /// Something changed locally in `source`; sync a few seconds later (coalesced).
@@ -523,7 +552,12 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func sync(_ id: UUID, manual: Bool = false) {
+    /// Starts a sync pass unless one is running.
+    /// - manual: the user asked (ignores "자동 동기화" and "Wi-Fi에서만").
+    /// - full: list the whole NAS folder (default: only when the user asked). Otherwise the
+    ///   pass follows the change feed and takes seconds whatever the size of the library.
+    /// - catchUp: after a quick pass, also do the full one when it is due.
+    func sync(_ id: UUID, manual: Bool = false, full: Bool? = nil, catchUp: Bool = true) {
         guard syncTasks[id] == nil, let account = account(id) else { return }
         var status = syncStatus[id] ?? AccountSyncStatus()
         if !manual {
@@ -558,18 +592,21 @@ final class AppModel: ObservableObject {
                 if background != .invalid { UIApplication.shared.endBackgroundTask(background) }
             }
             do {
-                let report = try await engine.run(options: options, busy: busy, progress: onProgress)
-                guard let self else { return }
-                self.syncStatus[id] = AccountSyncStatus(phase: .idle, progress: nil, lastSync: Date(), lastReport: report)
-                self.conflicts[id] = report.conflicts
-                if let index = self.accounts.firstIndex(where: { $0.id == id }) {
-                    self.accounts[index].lastSync = Date()
-                    self.persistAccounts()
+                let mode: SyncMode = (full ?? manual) ? .full : .quick
+                let report = try await engine.run(options: options, busy: busy, mode: mode, progress: onProgress)
+                // News from the other devices is in. Changes made outside the app (File Station,
+                // a PC…) only show in a full listing, which follows when it is due.
+                var fullScanDue = false
+                if catchUp && !report.fullScan {
+                    let last = await engine.lastFullScan
+                    fullScanDue = last.map { Date().timeIntervalSince($0) > AppModel.fullScanInterval } ?? true
                 }
-                if !report.errors.isEmpty {
-                    self.syncStatus[id]?.phase = .error("일부 파일을 동기화하지 못했습니다 (\(report.errors.count)개).")
+                self?.finishedPass(id, report: report, more: fullScanDue)
+                if fullScanDue {
+                    try Task.checkCancellation()
+                    let second = try await engine.run(options: options, busy: busy, mode: .full, progress: onProgress)
+                    self?.finishedPass(id, report: second, more: false)
                 }
-                self.refreshLibrary()
             } catch is CancellationError {
                 self?.syncStatus[id]?.phase = .idle
             } catch {
@@ -583,12 +620,26 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func finishedPass(_ id: UUID, report: SyncReport, more: Bool) {
+        syncStatus[id] = AccountSyncStatus(phase: more ? .syncing : .idle, progress: nil, lastSync: Date(),
+                                           lastReport: report)
+        conflicts[id] = report.conflicts
+        if let index = accounts.firstIndex(where: { $0.id == id }) {
+            accounts[index].lastSync = Date()
+            persistAccounts()
+        }
+        if !more, !report.errors.isEmpty {
+            syncStatus[id]?.phase = .error("일부 파일을 동기화하지 못했습니다 (\(report.errors.count)개).")
+        }
+        refreshLibrary()
+    }
+
     func resolve(_ conflict: SyncConflict, account id: UUID, with resolution: ConflictResolution) {
         guard let engine = engine(for: id) else { return }
         conflicts[id]?.removeAll { $0.path == conflict.path }
         Task {
             await engine.resolve(conflict.path, with: resolution)
-            sync(id, manual: true)
+            sync(id, manual: true, full: false)
         }
     }
 
@@ -608,7 +659,8 @@ final class AppModel: ObservableObject {
         loadConflicts()
         syncAll()
         periodic?.invalidate()
-        periodic = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
+        // A pass with no news is one small request, so checking often is cheap.
+        periodic = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in self?.syncAll() }
         }
     }
@@ -616,7 +668,8 @@ final class AppModel: ObservableObject {
     func enteredBackground() {
         periodic?.invalidate()
         periodic = nil
-        syncAll()
+        syncAll(catchUp: false)   // pending edits go up in the time the system grants now
+        BackgroundSync.schedule()
     }
 }
 #endif

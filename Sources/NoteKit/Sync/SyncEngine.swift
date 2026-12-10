@@ -2,13 +2,42 @@ import Foundation
 
 /// Persistent sync state of one account (Application Support/Sync/<id>.json).
 public struct SyncState: Codable, Equatable, Sendable {
-    public var version = 1
+    public var version = 2
     public var records: [String: SyncRecord] = [:]
     public var conflicts: [String: SyncConflict] = [:]
     public var resolutions: [String: ConflictResolution] = [:]
     public var lastSync: Date?
+    /// The NAS folder as this device last saw it (nil: never looked at all of it).
+    public var remote: [String: RemoteStamp]?
+    public var lastFullScan: Date?
+    /// Names this device's journal in the change feed.
+    public var deviceID = UUID().uuidString.lowercased()
+    /// This device's journal, and whether the NAS copy is behind it.
+    public var journal: ChangeJournal?
+    public var journalDirty = false
+    /// The feed folder exists on the NAS and holds this device's journal.
+    public var feedReady = false
+    /// How far the other devices' journals have been read (by file name).
+    public var feedSeen: [String: FeedCursor] = [:]
 
     public init() {}
+
+    public init(from decoder: Decoder) throws {
+        // Fields added after version 1 are optional, so an older state file keeps its records.
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        records = try c.decodeIfPresent([String: SyncRecord].self, forKey: .records) ?? [:]
+        conflicts = try c.decodeIfPresent([String: SyncConflict].self, forKey: .conflicts) ?? [:]
+        resolutions = try c.decodeIfPresent([String: ConflictResolution].self, forKey: .resolutions) ?? [:]
+        lastSync = try c.decodeIfPresent(Date.self, forKey: .lastSync)
+        remote = try c.decodeIfPresent([String: RemoteStamp].self, forKey: .remote)
+        lastFullScan = try c.decodeIfPresent(Date.self, forKey: .lastFullScan)
+        deviceID = try c.decodeIfPresent(String.self, forKey: .deviceID) ?? deviceID
+        journal = try c.decodeIfPresent(ChangeJournal.self, forKey: .journal)
+        journalDirty = try c.decodeIfPresent(Bool.self, forKey: .journalDirty) ?? false
+        feedReady = try c.decodeIfPresent(Bool.self, forKey: .feedReady) ?? false
+        feedSeen = try c.decodeIfPresent([String: FeedCursor].self, forKey: .feedSeen) ?? [:]
+    }
 }
 
 public struct SyncProgress: Sendable, Equatable {
@@ -35,6 +64,8 @@ public struct SyncReport: Sendable, Equatable {
     public var errors: [String] = []
     /// Local paths that changed (for refreshing open views).
     public var changedLocalPaths: [String] = []
+    /// The pass listed the whole NAS folder (false: it only followed the change feed).
+    public var fullScan = false
     public var finished = Date()
 
     public var transferred: Int { uploaded + downloaded + deletedLocal + deletedRemote }
@@ -53,11 +84,23 @@ public enum SyncError: Error, LocalizedError {
     }
 }
 
+/// The snapshot a quick pass relied on does not match the NAS; look at all of it.
+private struct SnapshotStale: Error {}
+/// The change feed is missing, damaged or no longer reaches back far enough.
+private struct FeedUnusable: Error {}
+
 /// Two-way mirror between a local folder and a NAS folder.
 ///
 /// The app always works on the local mirror (fast, offline-capable); the
 /// engine reconciles it with the NAS using `SyncPlanner`. State is saved after
 /// every transfer, so an interrupted sync resumes where it stopped.
+///
+/// A pass is `full` (lists the whole NAS folder) or `quick` (follows the change
+/// feed, see `ChangeJournal`). Either way the planner gets the same three
+/// inputs; a quick pass takes the NAS side from the snapshot of the last look,
+/// brought up to date with the paths other devices journaled. Before a quick
+/// pass overwrites or deletes something on the NAS it checks that the snapshot
+/// was right about it, and switches to a full pass when it was not.
 public actor SyncEngine {
     public let localRoot: URL
     public let remoteRoot: String
@@ -66,6 +109,10 @@ public actor SyncEngine {
     private let deviceName: String
     private var state: SyncState
     private let fm = FileManager.default
+    /// The running pass is quick: check the NAS before overwriting or deleting there.
+    private var verifying = false
+    /// Folders this pass created on the NAS (nothing in them can be unknown).
+    private var freshDirectories: Set<String> = []
 
     public init(remote: RemoteFileSystem, localRoot: URL, remoteRoot: String, stateURL: URL,
                 deviceName: String = "iPad") {
@@ -86,6 +133,8 @@ public actor SyncEngine {
     public var currentState: SyncState { state }
     public var conflicts: [SyncConflict] { state.conflicts.values.sorted { $0.path < $1.path } }
     public var lastSync: Date? { state.lastSync }
+    /// When the whole NAS folder was last listed (nil: never).
+    public var lastFullScan: Date? { state.lastFullScan }
 
     private func saveState() {
         try? fm.createDirectory(at: stateURL.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -134,23 +183,250 @@ public actor SyncEngine {
         return out
     }
 
-    // MARK: Running
+    // MARK: Change feed
 
-    /// One full sync pass. `busy` holds library paths of notebooks open for editing.
-    public func run(options: SyncOptions, busy: Set<String> = [],
-                    progress: (@Sendable (SyncProgress) -> Void)? = nil) async throws -> SyncReport {
-        try await run(options: options, busy: busy, progress: progress, followUp: false)
+    private var feedFolder: String { remotePath("/" + ChangeJournal.folderName) }
+
+    private var tmpDirectory: URL { localRoot.appendingPathComponent(".sync-tmp", isDirectory: true) }
+
+    /// Reads the other devices' journals. Returns the paths they changed since the
+    /// last read and the cursors to remember once those paths have been looked at.
+    /// `strict`: fail when a journal cannot tell everything that happened (quick pass).
+    private func readFeed(strict: Bool) async throws -> (paths: Set<String>, cursors: [String: FeedCursor]) {
+        let listing: [RemoteItem]
+        do {
+            listing = try await remote.list(feedFolder)
+        } catch RemoteError.notFound {
+            // No feed yet. A missing sync folder is for the full pass to report.
+            if strict, try await remote.stat(remoteRoot) == nil { throw FeedUnusable() }
+            listing = []
+        }
+        var paths: Set<String> = []
+        var cursors: [String: FeedCursor] = [:]
+        let own = state.deviceID + ".json"
+        for item in listing where !item.isDirectory && item.name.hasSuffix(".json") && item.name != own {
+            let seen = state.feedSeen[item.name]
+            if let seen, seen.sig == item.signature { continue }
+            try fm.createDirectory(at: tmpDirectory, withIntermediateDirectories: true)
+            let tmp = tmpDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? fm.removeItem(at: tmp) }
+            let journal: ChangeJournal
+            do {
+                try await remote.download(item.path, to: tmp)
+                journal = try JSONDecoder().decode(ChangeJournal.self, from: Data(contentsOf: tmp))
+            } catch {
+                if strict { throw FeedUnusable() }
+                continue   // half-written or foreign file; read it next time
+            }
+            if let changed = journal.changes(after: seen?.seq ?? 0) {
+                paths.formUnion(changed.map { RemotePath.normalize($0) })
+            } else if strict {
+                throw FeedUnusable()
+            }
+            cursors[item.name] = FeedCursor(sig: item.signature, seq: journal.seq)
+        }
+        return (paths, cursors)
     }
 
-    private func run(options: SyncOptions, busy: Set<String>, progress: (@Sendable (SyncProgress) -> Void)?,
-                     followUp: Bool) async throws -> SyncReport {
+    private static func drop(_ path: String, from snapshot: inout [String: RemoteStamp]) {
+        for key in snapshot.keys where RemotePath.isAncestor(path, of: key) { snapshot[key] = nil }
+    }
+
+    private static func put(_ item: RemoteItem, at path: String, in snapshot: inout [String: RemoteStamp]) {
+        if let old = snapshot[path], old.d != item.isDirectory { drop(path, from: &snapshot) }
+        snapshot[path] = RemoteStamp(item)
+        // It exists, so the folders above it do too.
+        var parent = RemotePath.parent(path)
+        while parent != "/" && snapshot[parent]?.d != true {
+            drop(parent, from: &snapshot)
+            snapshot[parent] = RemoteStamp(RemoteItem(path: parent, isDirectory: true))
+            parent = RemotePath.parent(parent)
+        }
+    }
+
+    /// Looks at `paths` on the NAS and brings the snapshot up to date with what is there.
+    private func refresh(_ paths: Set<String>, in snapshot: inout [String: RemoteStamp]) async throws {
+        let wanted = paths.filter { $0 != "/" && !RemotePath.components($0).contains(where: FileNaming.isIgnored) }
+        let groups = Dictionary(grouping: wanted) { RemotePath.parent($0) }
+        for (parent, children) in groups {
+            try Task.checkCancellation()
+            if children.count > 2 {
+                // Many changes in one folder (a notebook's pages): one listing instead of many lookups.
+                var listed: [String: RemoteItem] = [:]
+                do {
+                    for item in try await remote.list(remotePath(parent)) {
+                        if let rel = RemotePath.relative(item.path, to: remoteRoot) { listed[rel] = item }
+                    }
+                } catch RemoteError.notFound {
+                    if parent != "/" { Self.drop(parent, from: &snapshot) }
+                    continue
+                }
+                for child in children {
+                    if let item = listed[child] {
+                        Self.put(item, at: child, in: &snapshot)
+                    } else {
+                        Self.drop(child, from: &snapshot)
+                    }
+                }
+            } else {
+                for child in children {
+                    if let item = try await remote.stat(remotePath(child)) {
+                        Self.put(item, at: child, in: &snapshot)
+                    } else {
+                        Self.drop(child, from: &snapshot)
+                    }
+                }
+            }
+        }
+    }
+
+    /// The NAS side for a quick pass: the snapshot, updated from the change feed.
+    private func scanRemoteQuickly() async throws -> [String: RemoteItem] {
+        guard var snapshot = state.remote else { throw FeedUnusable() }
+        let feed = try await readFeed(strict: true)
+        if !feed.paths.isEmpty {
+            do {
+                try await refresh(feed.paths, in: &snapshot)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let error as RemoteError where error.stopsSync {
+                throw error
+            } catch {
+                throw FeedUnusable()
+            }
+        }
+        if !feed.cursors.isEmpty {
+            state.remote = snapshot
+            state.feedSeen.merge(feed.cursors) { _, new in new }
+            saveState()
+        }
+        var out: [String: RemoteItem] = [:]
+        out.reserveCapacity(snapshot.count)
+        for (path, stamp) in snapshot { out[path] = stamp.item(path: path) }
+        return out
+    }
+
+    /// Notes a change this device made on the NAS: in the snapshot (`item` nil = gone)
+    /// and in the journal other devices read.
+    private func remoteDidChange(_ path: String, _ item: RemoteItem?) {
+        if state.remote != nil {
+            if let item {
+                state.remote?[path] = RemoteStamp(item)
+            } else {
+                for key in (state.remote ?? [:]).keys where RemotePath.isAncestor(path, of: key) {
+                    state.remote?[key] = nil
+                }
+            }
+        }
+        var journal = state.journal ?? ChangeJournal(device: state.deviceID, name: deviceName)
+        journal.record(path)
+        state.journal = journal
+        state.journalDirty = true
+    }
+
+    /// Uploads this device's journal when it has news (best effort: a read-only
+    /// NAS simply has no feed, and other devices fall back to full passes).
+    private func publishJournal() async {
+        guard state.journalDirty || !state.feedReady else { return }
+        let journal = state.journal ?? ChangeJournal(device: state.deviceID, name: deviceName)
+        let tmp = tmpDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: tmp) }
+        do {
+            try fm.createDirectory(at: tmpDirectory, withIntermediateDirectories: true)
+            try JSONEncoder().encode(journal).write(to: tmp)
+            if !state.feedReady { try await remote.createDirectory(feedFolder) }
+            _ = try await remote.upload(from: tmp, to: RemotePath.join(feedFolder, journal.fileName), modified: nil)
+            // Changes journaled while the upload ran stay dirty.
+            if state.journal == nil || state.journal == journal { state.journalDirty = false }
+            state.journal = state.journal ?? journal
+            state.feedReady = true
+        } catch {
+            state.feedReady = false
+        }
+        saveState()
+    }
+
+    /// Quick passes only: throws `SnapshotStale` when the NAS does not hold at `path`
+    /// what the snapshot says, i.e. something changed there that no journal mentioned.
+    private func verifySnapshot(_ path: String, known: RemoteItem?, deleting: Bool) async throws {
+        guard verifying else { return }
+        guard let known else {
+            // Believed new on the NAS. Inside a folder this pass created there is nothing to find.
+            if freshDirectories.contains(RemotePath.parent(path)) { return }
+            if try await remote.stat(remotePath(path)) != nil { throw SnapshotStale() }
+            return
+        }
+        if known.isDirectory {
+            guard deleting else { return }
+            var expected: [String: String] = [:]
+            for (key, stamp) in state.remote ?? [:] where key != path && RemotePath.isAncestor(path, of: key) {
+                expected[key] = stamp.item(path: key).signature
+            }
+            var actual: [String: String] = [:]
+            do {
+                for item in try await remote.listRecursive(remotePath(path)) {
+                    guard let rel = RemotePath.relative(item.path, to: remoteRoot),
+                          !RemotePath.components(rel).contains(where: FileNaming.isIgnored) else { continue }
+                    actual[rel] = item.signature
+                }
+            } catch RemoteError.notFound {
+                return   // already gone
+            }
+            if actual != expected { throw SnapshotStale() }
+        } else if let actual = try await remote.stat(remotePath(path)), actual.signature != known.signature {
+            throw SnapshotStale()
+        }
+    }
+
+    // MARK: Running
+
+    /// One sync pass. `busy` holds library paths of notebooks open for editing.
+    public func run(options: SyncOptions, busy: Set<String> = [], mode: SyncMode = .full,
+                    progress: (@Sendable (SyncProgress) -> Void)? = nil) async throws -> SyncReport {
+        do {
+            return try await run(options: options, busy: busy, mode: mode, progress: progress, followUp: false)
+        } catch is SnapshotStale {
+            // The quick pass met something on the NAS it did not know about.
+            state.remote = nil
+            saveState()
+            return try await run(options: options, busy: busy, mode: .full, progress: progress, followUp: false)
+        }
+    }
+
+    private func run(options: SyncOptions, busy: Set<String>, mode: SyncMode,
+                     progress: (@Sendable (SyncProgress) -> Void)?, followUp: Bool) async throws -> SyncReport {
         progress?(SyncProgress(phase: .scanning, completed: 0, total: 0, currentItem: nil))
-        let remoteItems = try await scanRemote()
+        if state.journalDirty { await publishJournal() }   // left over from an interrupted pass
+
+        var scanned: [String: RemoteItem]?
+        if mode == .quick, state.remote != nil {
+            do {
+                scanned = try await scanRemoteQuickly()
+            } catch is FeedUnusable {
+                scanned = nil
+            }
+        }
+        let quick = scanned != nil
+        let remoteItems: [String: RemoteItem]
+        if let scanned {
+            remoteItems = scanned
+        } else {
+            // Journals are read before the listing, so nothing written in between is missed.
+            let feed = try? await readFeed(strict: false)
+            try Task.checkCancellation()
+            remoteItems = try await scanRemote()
+            // Safety: never turn "the NAS answered with nothing" into "delete everything here".
+            let knownRemote = state.records.values.filter { $0.remoteSig != nil }.count
+            if remoteItems.isEmpty && knownRemote >= 5 { throw SyncError.suspiciousEmptyRemote }
+            state.remote = remoteItems.mapValues { RemoteStamp($0) }
+            state.lastFullScan = Date()
+            if let feed { state.feedSeen.merge(feed.cursors) { _, new in new } }
+        }
+        verifying = quick
+        freshDirectories = []
+        defer { verifying = false }
         let localItems = scanLocal()
 
-        // Safety: never turn "the NAS answered with nothing" into "delete everything here".
-        let knownRemote = state.records.values.filter { $0.remoteSig != nil }.count
-        if remoteItems.isEmpty && knownRemote >= 5 { throw SyncError.suspiciousEmptyRemote }
         // A wiped mirror re-downloads instead of deleting the NAS copy.
         let knownLocal = state.records.values.filter { $0.localSig != nil }.count
         if localItems.isEmpty && knownLocal >= 5 {
@@ -165,6 +441,7 @@ public actor SyncEngine {
         let plan = SyncPlanner.plan(local: localItems, remote: remoteItems, base: state.records, busy: busy,
                                     resolutions: resolutions, downloadOnDemand: options.downloadOnDemand)
         var report = SyncReport()
+        report.fullScan = !quick
         let transfers = plan.actions.filter { $0.phase != 4 }.count
         var done = 0
         var madeCopies = false
@@ -191,10 +468,14 @@ public actor SyncEngine {
                 if case .conflictCopy = action { madeCopies = true }
             } catch let error as RemoteError where error.stopsSync {
                 saveState()
+                await publishJournal()
                 throw error   // credentials / certificate / full-disk problems stop the whole sync
             } catch is CancellationError {
                 saveState()
                 throw CancellationError()
+            } catch let stale as SnapshotStale {
+                saveState()
+                throw stale
             } catch {
                 report.errors.append("\(action.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))): \(error.localizedDescription)")
             }
@@ -214,6 +495,7 @@ public actor SyncEngine {
         state.conflicts = conflicts
         state.lastSync = Date()
         saveState()
+        await publishJournal()
 
         report.conflicts = conflicts.values.sorted { $0.path < $1.path }
         report.finished = Date()
@@ -222,7 +504,8 @@ public actor SyncEngine {
         let autoResolve = options.keepBothOnConflict && !plan.conflicts.isEmpty
         if !followUp && (madeCopies || autoResolve) {
             // Upload conflict copies right away / settle new conflicts as "keep both".
-            let next = try await run(options: options, busy: busy, progress: nil, followUp: true)
+            // The NAS was just looked at, so the follow-up works from the snapshot.
+            let next = try await run(options: options, busy: busy, mode: .quick, progress: nil, followUp: true)
             report.uploaded += next.uploaded
             report.downloaded += next.downloaded
             report.changedLocalPaths += next.changedLocalPaths
@@ -237,8 +520,14 @@ public actor SyncEngine {
         let p = action.path
         switch action {
         case .makeRemoteDirectory:
+            if verifying, remoteItems[p] == nil {
+                // A folder nobody journaled: its contents are unknown.
+                if try await remote.stat(remotePath(p)) != nil { throw SnapshotStale() }
+                freshDirectories.insert(p)
+            }
             try await remote.createDirectory(remotePath(p))
             state.records[p] = SyncRecord(isDirectory: true, localSig: "dir", remoteSig: "dir")
+            remoteDidChange(p, RemoteItem(path: p, isDirectory: true))
 
         case .makeLocalDirectory:
             try fm.createDirectory(at: localURL(p), withIntermediateDirectories: true)
@@ -248,8 +537,12 @@ public actor SyncEngine {
         case .upload:
             let url = localURL(p)
             guard let entry = localEntry(p) else { return }   // vanished meanwhile
+            try await verifySnapshot(p, known: remoteItems[p], deleting: false)
             var item = try await remote.upload(from: url, to: remotePath(p), modified: entry.modified)
             if item == nil { item = try await remote.stat(remotePath(p)) }
+            var seen = item ?? RemoteItem(path: p, isDirectory: false, size: entry.size, modified: entry.modified)
+            seen.path = p
+            remoteDidChange(p, seen)
             state.records[p] = SyncRecord(isDirectory: false, localSig: entry.signature, remoteSig: item?.signature,
                                           remoteSize: item?.size ?? entry.size, remoteModified: item?.modified)
             report.uploaded += 1
@@ -261,8 +554,10 @@ public actor SyncEngine {
             report.changedLocalPaths.append(p)
 
         case .deleteRemote:
+            try await verifySnapshot(p, known: remoteItems[p], deleting: true)
             try await remote.delete(remotePath(p))
             removeRecords(under: p)
+            remoteDidChange(p, nil)
             report.deletedRemote += 1
 
         case .deleteLocal:
@@ -306,7 +601,7 @@ public actor SyncEngine {
     }
 
     private func downloadFile(_ rel: String, item: RemoteItem) async throws {
-        let tmpDir = localRoot.appendingPathComponent(".sync-tmp", isDirectory: true)
+        let tmpDir = tmpDirectory
         try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
         let tmp = tmpDir.appendingPathComponent(UUID().uuidString)
         defer { try? fm.removeItem(at: tmp) }
@@ -372,6 +667,7 @@ public actor SyncEngine {
         var relItem = item
         relItem.path = rel
         try await downloadFile(rel, item: relItem)
+        if state.remote != nil { state.remote?[rel] = RemoteStamp(relItem) }
         saveState()
         return localURL(rel)
     }
@@ -381,7 +677,9 @@ public actor SyncEngine {
         let rel = RemotePath.normalize(path)
         try await remote.delete(remotePath(rel))
         state.records[rel] = nil
+        remoteDidChange(rel, nil)
         saveState()
+        await publishJournal()
     }
 
     /// Frees space: removes the local copy of a downloaded file but keeps it on the NAS.
@@ -403,7 +701,12 @@ public actor SyncEngine {
 
     /// Forgets everything (e.g. when the sync folder changes).
     public func reset() {
-        state = SyncState()
+        // The journal keeps its numbering: other devices remember how far they read it.
+        var fresh = SyncState()
+        fresh.deviceID = state.deviceID
+        fresh.journal = state.journal
+        fresh.journalDirty = state.journalDirty
+        state = fresh
         saveState()
     }
 }

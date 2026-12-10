@@ -140,9 +140,9 @@ final class SyncEngineTests: XCTestCase {
         nas = LocalFolderFileSystem(rootURL: dir.sub("nas"))
     }
 
-    private func device(_ name: String) -> (SyncEngine, LibraryFileSystem) {
+    private func device(_ name: String, remote: RemoteFileSystem? = nil) -> (SyncEngine, LibraryFileSystem) {
         let root = dir.sub("device-\(name)")
-        let engine = SyncEngine(remote: nas, localRoot: root, remoteRoot: "/home/Notes",
+        let engine = SyncEngine(remote: remote ?? nas, localRoot: root, remoteRoot: "/home/Notes",
                                 stateURL: dir.url.appendingPathComponent("state-\(name).json"), deviceName: name)
         return (engine, LibraryFileSystem(root: root))
     }
@@ -278,5 +278,252 @@ final class SyncEngineTests: XCTestCase {
         } catch SyncError.remoteFolderMissing {
             XCTAssertTrue(libA.exists("/a.txt"))
         }
+    }
+
+    // MARK: Quick passes (change feed)
+
+    func testQuickPassFollowsTheChangeFeed() async throws {
+        let counter = CountingFileSystem(nas)
+        let (engineA, libA) = device("A", remote: counter)
+        let (engineB, libB) = device("B")
+        let doc = NotebookDocument(title: "선형대수", pageCount: 5)
+        let pkgA = try NotebookPackage.create(in: libA.root, document: doc)
+        for page in doc.pages { try pkgA.writeInk(Data(repeating: 1, count: 100), pageID: page.id) }
+        // The first pass has nothing to go by and lists the NAS, whatever was asked for.
+        let first = try await engineA.run(options: options, mode: .quick)
+        XCTAssertTrue(first.fullScan)
+        XCTAssertEqual(first.uploaded, 6)
+        let firstB = try await engineB.run(options: options, mode: .quick)
+        XCTAssertTrue(firstB.fullScan)
+        XCTAssertEqual(firstB.downloaded, 6)
+        let pkgB = NotebookPackage(url: libB.url(for: "/선형대수.inknote"))
+
+        _ = try await engineA.run(options: options, mode: .quick)   // A meets B's (empty) journal
+
+        // Nothing changed anywhere: one listing of the feed folder, nothing else.
+        counter.reset()
+        let idle = try await engineA.run(options: options, mode: .quick)
+        XCTAssertFalse(idle.fullScan)
+        XCTAssertEqual(idle.transferred, 0)
+        XCTAssertEqual(counter.lists, 1)
+        XCTAssertEqual(counter.recursiveLists, 0)
+        XCTAssertEqual(counter.stats, 0)
+        XCTAssertEqual(counter.downloads, 0)
+
+        // One page edited on B arrives on A without A walking the NAS folder.
+        try bump(pkgB.inkURL(pageID: doc.pages[2].id), String(repeating: "x", count: 200))
+        let up = try await engineB.run(options: options, mode: .quick)
+        XCTAssertFalse(up.fullScan)
+        XCTAssertEqual(up.uploaded, 1)
+        counter.reset()
+        let down = try await engineA.run(options: options, mode: .quick)
+        XCTAssertFalse(down.fullScan)
+        XCTAssertEqual(down.downloaded, 1)
+        XCTAssertEqual(pkgA.readInk(pageID: doc.pages[2].id)?.count, 200)
+        XCTAssertEqual(counter.recursiveLists, 0)
+        XCTAssertEqual(counter.lists, 1)
+        XCTAssertEqual(counter.stats, 1)
+
+        // A whole new notebook, then its deletion, travel the same way.
+        let other = NotebookDocument(title: "새 노트", pageCount: 4)
+        let otherB = try NotebookPackage.create(in: libB.root, document: other)
+        for page in other.pages { try otherB.writeInk(Data(repeating: 2, count: 50), pageID: page.id) }
+        _ = try await engineB.run(options: options, mode: .quick)
+        counter.reset()
+        let created = try await engineA.run(options: options, mode: .quick)
+        XCTAssertFalse(created.fullScan)
+        XCTAssertEqual(created.downloaded, 5)
+        XCTAssertEqual(counter.recursiveLists, 0)
+        XCTAssertEqual(try NotebookPackage(url: libA.url(for: "/새 노트.inknote")).readDocument().id, other.id)
+
+        try libB.delete("/새 노트.inknote")
+        let removed = try await engineB.run(options: options, mode: .quick)
+        XCTAssertFalse(removed.fullScan)
+        XCTAssertEqual(removed.deletedRemote, 1)
+        let gone = try await engineA.run(options: options, mode: .quick)
+        XCTAssertFalse(gone.fullScan)
+        XCTAssertEqual(gone.deletedLocal, 1)
+        XCTAssertFalse(libA.exists("/새 노트.inknote"))
+
+        // Both sides agree with a full look at the NAS.
+        let checkA = try await engineA.run(options: options)
+        let checkB = try await engineB.run(options: options)
+        XCTAssertEqual(checkA.transferred, 0)
+        XCTAssertEqual(checkB.transferred, 0)
+        XCTAssertTrue(checkA.conflicts.isEmpty && checkB.conflicts.isEmpty)
+    }
+
+    func testQuickPassReportsConflicts() async throws {
+        let (engineA, libA) = device("A")
+        let (engineB, libB) = device("B")
+        try Data("v1".utf8).write(to: libA.url(for: "/a.txt"))
+        var eager = options
+        eager.downloadOnDemand = false
+        _ = try await engineA.run(options: eager)
+        _ = try await engineB.run(options: eager)
+        try bump(libA.url(for: "/a.txt"), "from A")
+        try bump(libB.url(for: "/a.txt"), "from B, longer")
+        _ = try await engineA.run(options: eager, mode: .quick)
+        let report = try await engineB.run(options: eager, mode: .quick)
+        XCTAssertFalse(report.fullScan)
+        XCTAssertEqual(report.conflicts.map(\.path), ["/a.txt"])
+        // Still a conflict on the next quick pass (the snapshot remembers the NAS version).
+        let again = try await engineB.run(options: eager, mode: .quick)
+        XCTAssertEqual(again.conflicts.map(\.path), ["/a.txt"])
+        XCTAssertEqual(again.uploaded, 0)
+        await engineB.resolve("/a.txt", with: .keepRemote)
+        let resolved = try await engineB.run(options: eager, mode: .quick)
+        XCTAssertTrue(resolved.conflicts.isEmpty)
+        XCTAssertEqual(try String(contentsOf: libB.url(for: "/a.txt"), encoding: .utf8), "from A")
+    }
+
+    func testQuickPassDoesNotOverwriteChangesMadeOutsideTheApp() async throws {
+        let (engineA, libA) = device("A")
+        try Data("v1".utf8).write(to: libA.url(for: "/a.txt"))
+        try Data("keep".utf8).write(to: libA.url(for: "/b.txt"))
+        _ = try await engineA.run(options: options)
+        // Edited on the NAS directly (File Station, a PC…): no journal mentions it.
+        let nasRoot = dir.sub("nas").appendingPathComponent("home/Notes")
+        try bump(nasRoot.appendingPathComponent("a.txt"), "edited on the NAS")
+        try Data("new on the NAS".utf8).write(to: nasRoot.appendingPathComponent("c.txt"))
+
+        // A quick pass cannot know…
+        let blind = try await engineA.run(options: options, mode: .quick)
+        XCTAssertFalse(blind.fullScan)
+        XCTAssertEqual(blind.transferred, 0)
+        // …but before it overwrites the file it checks, and switches to a full pass.
+        try bump(libA.url(for: "/a.txt"), "edited here")
+        let report = try await engineA.run(options: options, mode: .quick)
+        XCTAssertTrue(report.fullScan)
+        XCTAssertEqual(report.uploaded, 0)
+        XCTAssertEqual(report.conflicts.map(\.path), ["/a.txt"])
+        XCTAssertEqual(try String(contentsOf: nasRoot.appendingPathComponent("a.txt"), encoding: .utf8), "edited on the NAS")
+        let placeholders = await engineA.placeholders(in: "/")
+        XCTAssertEqual(placeholders.map(\.fileName), ["c.txt"])
+    }
+
+    func testQuickPassChecksBeforeDeletingAFolderOnTheNAS() async throws {
+        let (engineA, libA) = device("A")
+        let folder = try libA.createFolder(named: "강의", in: "/")
+        try Data("x".utf8).write(to: libA.url(for: folder + "/a.txt"))
+        _ = try await engineA.run(options: options)
+        let nasRoot = dir.sub("nas").appendingPathComponent("home/Notes")
+        try Data("added on the NAS".utf8).write(to: nasRoot.appendingPathComponent("강의/b.txt"))
+        try libA.delete(folder)
+        let report = try await engineA.run(options: options, mode: .quick)
+        XCTAssertTrue(report.fullScan)
+        // The folder survives because something in it changed on the NAS.
+        let kept = try await nas.stat("/home/Notes/강의/b.txt")
+        XCTAssertNotNil(kept)
+    }
+
+    func testOlderStateFileKeepsItsRecords() throws {
+        let json = """
+        {"version":1,"records":{"/a.txt":{"isDirectory":false,"localSig":"2:1000","remoteSig":"s:2:1","remoteSize":2}},
+         "conflicts":{},"resolutions":{}}
+        """
+        let state = try NotebookDocument.decoder.decode(SyncState.self, from: Data(json.utf8))
+        XCTAssertEqual(state.records["/a.txt"]?.remoteSig, "s:2:1")
+        XCTAssertNil(state.remote)
+        XCTAssertFalse(state.deviceID.isEmpty)
+        let again = try NotebookDocument.decoder.decode(SyncState.self, from: NotebookDocument.encoder.encode(state))
+        XCTAssertEqual(again, state)
+    }
+}
+
+final class ChangeJournalTests: XCTestCase {
+    func testJournalKeepsTheLatestEntryPerPathAndKnowsItsReach() {
+        var journal = ChangeJournal(device: "d", name: "iPad")
+        journal.record("/a")
+        journal.record("/b")
+        journal.record("/a")
+        XCTAssertEqual(journal.entries.map(\.p), ["/b", "/a"])
+        XCTAssertEqual(journal.seq, 3)
+        XCTAssertEqual(journal.changes(after: 0), ["/b", "/a"])
+        XCTAssertEqual(journal.changes(after: 2), ["/a"])
+        XCTAssertEqual(journal.changes(after: 3), [])
+        XCTAssertNil(journal.changes(after: 9))   // a journal that started over
+
+        for i in 0..<(ChangeJournal.maxEntries + 10) { journal.record("/f\(i)") }
+        XCTAssertEqual(journal.entries.count, ChangeJournal.maxEntries)
+        XCTAssertNil(journal.changes(after: 3))   // too far back: entries were dropped
+        XCTAssertEqual(journal.changes(after: journal.first - 1)?.count, ChangeJournal.maxEntries)
+        XCTAssertEqual(journal.changes(after: journal.seq - 1), ["/f\(ChangeJournal.maxEntries + 9)"])
+    }
+
+    func testJournalFormatIsSharedWithAndroid() throws {
+        let json = #"{"format":1,"device":"abc","name":"Galaxy Tab","seq":7,"first":3,"entries":[{"s":3,"p":"/a.pdf"},{"s":7,"p":"/n.inknote/pages/1.ink"}],"future":true}"#
+        let journal = try JSONDecoder().decode(ChangeJournal.self, from: Data(json.utf8))
+        XCTAssertEqual(journal.fileName, "abc.json")
+        XCTAssertEqual(journal.changes(after: 2), ["/a.pdf", "/n.inknote/pages/1.ink"])
+        XCTAssertNil(journal.changes(after: 1))
+    }
+
+    func testRemoteStampKeepsTheSignature() {
+        let date = Date(timeIntervalSince1970: 1_790_000_000.9996)
+        for item in [RemoteItem(path: "/a", isDirectory: false, size: 12, modified: date),
+                     RemoteItem(path: "/a", isDirectory: false, size: 12, modified: date, etag: "v2"),
+                     RemoteItem(path: "/a", isDirectory: true)] {
+            XCTAssertEqual(RemoteStamp(item).item(path: "/a").signature, item.signature)
+        }
+    }
+}
+
+/// Counts the requests a sync pass makes.
+final class CountingFileSystem: RemoteFileSystem, @unchecked Sendable {
+    private let base: RemoteFileSystem
+    private let lock = NSLock()
+    private var counts: [String: Int] = [:]
+
+    init(_ base: RemoteFileSystem) { self.base = base }
+
+    private func count(_ key: String) {
+        lock.lock(); counts[key, default: 0] += 1; lock.unlock()
+    }
+
+    private func value(_ key: String) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        return counts[key] ?? 0
+    }
+
+    func reset() {
+        lock.lock(); counts = [:]; lock.unlock()
+    }
+
+    var lists: Int { value("list") }
+    var recursiveLists: Int { value("listRecursive") }
+    var stats: Int { value("stat") }
+    var downloads: Int { value("download") }
+
+    func list(_ path: String) async throws -> [RemoteItem] {
+        count("list")
+        return try await base.list(path)
+    }
+
+    func listRecursive(_ path: String) async throws -> [RemoteItem] {
+        count("listRecursive")
+        return try await base.listRecursive(path)
+    }
+
+    func stat(_ path: String) async throws -> RemoteItem? {
+        count("stat")
+        return try await base.stat(path)
+    }
+
+    func download(_ path: String, to localURL: URL) async throws {
+        count("download")
+        try await base.download(path, to: localURL)
+    }
+
+    func upload(from localURL: URL, to path: String, modified: Date?) async throws -> RemoteItem? {
+        try await base.upload(from: localURL, to: path, modified: modified)
+    }
+
+    func createDirectory(_ path: String) async throws { try await base.createDirectory(path) }
+    func delete(_ path: String) async throws { try await base.delete(path) }
+    func move(_ from: String, to: String) async throws { try await base.move(from, to: to) }
+
+    func testConnection(probeWrite: Bool, in folder: String) async throws -> ServerInfo {
+        try await base.testConnection(probeWrite: probeWrite, in: folder)
     }
 }

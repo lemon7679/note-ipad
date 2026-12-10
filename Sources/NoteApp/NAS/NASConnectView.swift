@@ -381,7 +381,7 @@ struct NASConnectView: View {
         VStack(alignment: .leading, spacing: 8) {
             SectionLabel(text: "동기화")
             CardGroup {
-                ToggleRow(title: "자동 동기화", subtitle: "앱을 열 때, 편집 후, 5분마다", isOn: $draft.options.autoSync)
+                ToggleRow(title: "자동 동기화", subtitle: "앱을 열 때, 편집 후, 1분마다 · 백그라운드에서도", isOn: $draft.options.autoSync)
                 CardDivider()
                 ToggleRow(title: "Wi-Fi에서만", subtitle: nil, isOn: $draft.options.wifiOnly)
                 CardDivider()

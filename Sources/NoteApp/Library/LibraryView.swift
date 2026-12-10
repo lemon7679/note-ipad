@@ -69,6 +69,7 @@ struct LibraryView: View {
         .background(NoteTheme.background)
         .toolbar(.hidden, for: .navigationBar)
         .task(id: "\(location.folder)|\(app.libraryRevision)|\(app.settings.librarySort.rawValue)") { await reload() }
+        .task(id: source) { app.opened(source) }
         .onChange(of: query) { _, text in
             Task { await runSearch(text) }
         }

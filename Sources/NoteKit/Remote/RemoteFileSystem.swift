@@ -125,7 +125,7 @@ public enum RemoteError: Error, LocalizedError, Equatable {
 public protocol RemoteFileSystem: AnyObject, Sendable {
     /// Immediate children of a folder.
     func list(_ path: String) async throws -> [RemoteItem]
-    /// Everything below a folder (default: breadth-first `list`).
+    /// Everything below a folder (default: `listTree`).
     func listRecursive(_ path: String) async throws -> [RemoteItem]
     /// nil when nothing exists at `path`.
     func stat(_ path: String) async throws -> RemoteItem?
@@ -143,17 +143,31 @@ public protocol RemoteFileSystem: AnyObject, Sendable {
 
 extension RemoteFileSystem {
     public func listRecursive(_ path: String) async throws -> [RemoteItem] {
-        var out: [RemoteItem] = []
-        var queue = [RemotePath.normalize(path)]
-        while !queue.isEmpty {
-            try Task.checkCancellation()
-            let dir = queue.removeFirst()
-            for item in try await list(dir) where !FileNaming.isIgnored(item.name) {
-                out.append(item)
-                if item.isDirectory { queue.append(item.path) }
+        try await listTree(path)
+    }
+
+    /// Everything below a folder, one `list` per folder, a few folders at a time
+    /// (a library of notebooks is hundreds of small folders).
+    public func listTree(_ path: String, concurrency: Int = 4) async throws -> [RemoteItem] {
+        let root = RemotePath.normalize(path)
+        return try await withThrowingTaskGroup(of: [RemoteItem].self) { group in
+            var out: [RemoteItem] = []
+            var pending = [root]
+            var running = 0
+            while !pending.isEmpty || running > 0 {
+                while running < concurrency, let dir = pending.popLast() {
+                    group.addTask { try await self.list(dir) }
+                    running += 1
+                }
+                guard let items = try await group.next() else { break }
+                running -= 1
+                for item in items where !FileNaming.isIgnored(item.name) {
+                    out.append(item)
+                    if item.isDirectory { pending.append(item.path) }
+                }
             }
+            return out
         }
-        return out
     }
 
     /// Writes and deletes a small probe folder to check write permission.
