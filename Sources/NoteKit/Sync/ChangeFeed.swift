@@ -41,6 +41,8 @@ public struct ChangeJournal: Codable, Equatable, Sendable {
     /// number below `first - 1` missed something and must look at everything.
     public var first = 1
     public var entries: [Entry] = []
+    /// Filler that makes consecutive versions of the file differ in size (see `publishJournal`).
+    public var pad: String?
 
     public static let folderName = ".note-sync"
     public static let maxEntries = 1000

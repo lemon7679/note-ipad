@@ -238,7 +238,6 @@ public actor SyncEngine {
         // It exists, so the folders above it do too.
         var parent = RemotePath.parent(path)
         while parent != "/" && snapshot[parent]?.d != true {
-            drop(parent, from: &snapshot)
             snapshot[parent] = RemoteStamp(RemoteItem(path: parent, isDirectory: true))
             parent = RemotePath.parent(parent)
         }
@@ -333,7 +332,11 @@ public actor SyncEngine {
         defer { try? fm.removeItem(at: tmp) }
         do {
             try fm.createDirectory(at: tmpDirectory, withIntermediateDirectories: true)
-            try JSONEncoder().encode(journal).write(to: tmp)
+            // Servers without ETags tell versions apart by size and whole-second time, so
+            // two versions written within a second must differ in size.
+            var padded = journal
+            padded.pad = String(repeating: " ", count: journal.seq % 61)
+            try JSONEncoder().encode(padded).write(to: tmp)
             if !state.feedReady { try await remote.createDirectory(feedFolder) }
             _ = try await remote.upload(from: tmp, to: RemotePath.join(feedFolder, journal.fileName), modified: nil)
             // Changes journaled while the upload ran stay dirty.
