@@ -153,24 +153,29 @@ public actor SyncEngine {
         if let data = try? NotebookDocument.encoder.encode(state) { try? data.write(to: stateURL, options: .atomic) }
     }
 
-    private func remotePath(_ rel: String) -> String { RemotePath.join(remoteRoot, rel) }
+    /// Where `rel` lives on the NAS. Always spelled precomposed (NFC), whatever spelling the
+    /// file system, an older state file or a journal used.
+    private func remotePath(_ rel: String) -> String { RemotePath.join(remoteRoot, RemotePath.precomposed(rel)) }
     private func localURL(_ rel: String) -> URL { localRoot.appendingRemotePath(rel) }
 
     // MARK: Scanning
 
     func scanLocal() -> [String: LocalEntry] {
         var out: [String: LocalEntry] = [:]
-        var queue = ["/"]
+        // (path as synced, folder as spelled on disk): Apple file systems hand names back
+        // decomposed; everything that leaves this device is precomposed (NFC).
+        var queue: [(rel: String, disk: URL)] = [("/", localRoot)]
         while !queue.isEmpty {
             let dir = queue.removeFirst()
-            let names = (try? fm.contentsOfDirectory(atPath: localURL(dir).path)) ?? []
+            let names = (try? fm.contentsOfDirectory(atPath: dir.disk.path)) ?? []
             for name in names where !FileNaming.isIgnored(name) {
-                let rel = RemotePath.join(dir, name)
-                guard let attrs = try? fm.attributesOfItem(atPath: localURL(rel).path) else { continue }
+                let rel = RemotePath.join(dir.rel, RemotePath.precomposed(name))
+                let disk = dir.disk.appendingPathComponent(name)
+                guard let attrs = try? fm.attributesOfItem(atPath: disk.path) else { continue }
                 let isDir = (attrs[.type] as? FileAttributeType) == .typeDirectory
                 out[rel] = LocalEntry(path: rel, isDirectory: isDir, size: (attrs[.size] as? NSNumber)?.int64Value ?? 0,
                                       modified: attrs[.modificationDate] as? Date)
-                if isDir { queue.append(rel) }
+                if isDir { queue.append((rel, disk)) }
             }
         }
         return out
@@ -184,15 +189,85 @@ public actor SyncEngine {
                 throw SyncError.remoteFolderMissing(remoteRoot)
             }
         }
+        var listing = try await remote.listRecursive(remoteRoot)
+        if listing.contains(where: { !RemotePath.isPrecomposed($0.name) && !FileNaming.isIgnored($0.name) }) {
+            // Names an earlier version uploaded decomposed: fold them into the precomposed ones.
+            // Best effort: what could not be merged now is tried again at the next full pass.
+            do {
+                try await mergeDecomposedNames(in: remoteRoot)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let error as RemoteError where error.stopsSync {
+                throw error
+            } catch {}
+            listing = try await remote.listRecursive(remoteRoot)
+        }
         var out: [String: RemoteItem] = [:]
-        for item in try await remote.listRecursive(remoteRoot) {
+        for item in listing {
             guard let rel = RemotePath.relative(item.path, to: remoteRoot), rel != "/" else { continue }
             if RemotePath.components(rel).contains(where: FileNaming.isIgnored) { continue }
+            // Of two spellings of one name (a merge that could not finish), the precomposed one counts.
+            if out[rel] != nil, !RemotePath.isPrecomposed(item.path) { continue }
             var copy = item
-            copy.path = rel
-            out[rel] = copy
+            copy.path = RemotePath.precomposed(rel)
+            out[copy.path] = copy
         }
         return out
+    }
+
+    // MARK: Decomposed names
+
+    /// Versions up to 0.1.22 uploaded names the way the iPad's file system spells them
+    /// (decomposed, NFD). A Linux NAS keeps "내신" (NFD) and "내신" (NFC, from Android or a PC)
+    /// as two folders that look the same. This renames decomposed names in `dir` (spelled as on
+    /// the NAS) and below; where both spellings exist, the decomposed one is folded into the other.
+    private func mergeDecomposedNames(in dir: String) async throws {
+        let children = try await remote.list(dir).filter { !FileNaming.isIgnored($0.name) }
+        for child in children where !RemotePath.isPrecomposed(child.name) {
+            try Task.checkCancellation()
+            let name = RemotePath.precomposed(child.name)
+            if let twin = children.first(where: { RemotePath.sameSpelling($0.name, name) }) {
+                try await fold(child, into: twin)
+            } else {
+                let target = RemotePath.join(dir, name)
+                // No twin listed, yet the precomposed name answers: this storage does not tell
+                // the spellings apart (the Files app, some SMB servers). Nothing to merge.
+                if try await remote.stat(target) != nil { continue }
+                try await remote.move(child.path, to: target)
+            }
+        }
+        for child in try await remote.list(dir) where child.isDirectory && !FileNaming.isIgnored(child.name) {
+            try await mergeDecomposedNames(in: child.path)
+        }
+    }
+
+    /// Moves what `source` (decomposed spelling) holds into `target`, then removes `source`.
+    /// Of a file that exists under both spellings, the newer one stays.
+    private func fold(_ source: RemoteItem, into target: RemoteItem) async throws {
+        guard source.isDirectory == target.isDirectory else { return }   // a file and a folder: leave both
+        if !source.isDirectory {
+            if (source.modified ?? .distantPast) > (target.modified ?? .distantPast) {
+                try await remote.delete(target.path)
+                try await remote.move(source.path, to: target.path)
+            } else {
+                try await remote.delete(source.path)
+            }
+            return
+        }
+        let existing = try await remote.list(target.path)
+        var unmoved = false
+        for child in try await remote.list(source.path) {
+            try Task.checkCancellation()
+            // Any spelling of the same name counts; the precomposed one first.
+            let twins = existing.filter { $0.name == child.name }
+            if let twin = twins.first(where: { RemotePath.isPrecomposed($0.name) }) ?? twins.first {
+                if twin.isDirectory != child.isDirectory { unmoved = true; continue }
+                try await fold(child, into: twin)
+            } else {
+                try await remote.move(child.path, to: RemotePath.join(target.path, RemotePath.precomposed(child.name)))
+            }
+        }
+        if !unmoved { try await remote.delete(source.path) }
     }
 
     // MARK: Change feed
@@ -543,7 +618,7 @@ public actor SyncEngine {
 
     private func execute(_ action: SyncAction, remote remoteItems: [String: RemoteItem],
                          report: inout SyncReport) async throws {
-        let p = action.path
+        let p = RemotePath.precomposed(action.path)
         switch action {
         case .makeRemoteDirectory:
             if verifying, remoteItems[p] == nil {

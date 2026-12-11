@@ -58,6 +58,22 @@ public enum RemotePath {
         return String(p.dropFirst(r.count))
     }
 
+    /// The spelling every device agrees on: precomposed (NFC) characters. Apple file systems hand
+    /// names back decomposed ("ㅎㅏㄴ" for "한"); sent as they are, a Linux NAS stores them as a second,
+    /// identical-looking name next to the one Android or a PC wrote.
+    public static func precomposed(_ path: String) -> String {
+        path.precomposedStringWithCanonicalMapping
+    }
+
+    /// Same code points. (`==` on strings calls the composed and the decomposed spelling equal.)
+    public static func sameSpelling(_ a: String, _ b: String) -> Bool {
+        a.unicodeScalars.elementsEqual(b.unicodeScalars)
+    }
+
+    public static func isPrecomposed(_ path: String) -> Bool {
+        sameSpelling(path, precomposed(path))
+    }
+
     /// Lower-cased extension of the last component ("" when none).
     public static func pathExtension(_ path: String) -> String {
         let n = name(path)

@@ -421,7 +421,8 @@ public final class SynologyClient: RemoteFileSystem, @unchecked Sendable {
 
     public func move(_ from: String, to: String) async throws {
         let src = RemotePath.normalize(from), dst = RemotePath.normalize(to)
-        if RemotePath.parent(src) == RemotePath.parent(dst) {
+        // Spelling, not `==`: a folder and its decomposed twin are different folders on the NAS.
+        if RemotePath.sameSpelling(RemotePath.parent(src), RemotePath.parent(dst)) {
             try await rename(src, to: RemotePath.name(dst))
             return
         }
@@ -437,7 +438,7 @@ public final class SynologyClient: RemoteFileSystem, @unchecked Sendable {
             let status = try await call("SYNO.FileStation.CopyMove", version: 3, method: "status", [("taskid", taskID)])
             if status["finished"] as? Bool == true { break }
         }
-        if RemotePath.name(src) != RemotePath.name(dst) {
+        if !RemotePath.sameSpelling(RemotePath.name(src), RemotePath.name(dst)) {
             try await rename(RemotePath.join(RemotePath.parent(dst), RemotePath.name(src)), to: RemotePath.name(dst))
         }
     }

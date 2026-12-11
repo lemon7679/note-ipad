@@ -469,6 +469,68 @@ final class SyncEngineTests: XCTestCase {
         XCTAssertEqual(flaky.attempts, 6)   // three attempts per file
     }
 
+    private func put(_ text: String, at url: URL, age: TimeInterval) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(text.utf8).write(to: url)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-age)], ofItemAtPath: url.path)
+    }
+
+    func testLocalNamesAreSyncedPrecomposed() async throws {
+        // Apple file systems hand names back decomposed; they must not travel that way.
+        let (engine, _) = device("A")
+        let nfd = "내신".decomposedStringWithCanonicalMapping
+        XCTAssertFalse(RemotePath.isPrecomposed(nfd))
+        XCTAssertTrue(nfd == "내신")   // equal as strings, different on a Linux NAS
+        try put("x", at: dir.sub("device-A").appendingPathComponent(nfd).appendingPathComponent("a.pdf"), age: 0)
+        let local = await engine.scanLocal()
+        XCTAssertEqual(local.count, 2)
+        for entry in local.values {
+            XCTAssertTrue(RemotePath.isPrecomposed(entry.path), entry.path)
+        }
+        XCTAssertTrue(local.keys.allSatisfy(RemotePath.isPrecomposed))
+    }
+
+    func testDecomposedTwinsOnTheNASAreMerged() async throws {
+        let fm = FileManager.default
+        let root = dir.sub("nas").appendingPathComponent("home").appendingPathComponent("Notes")
+        func nfd(_ s: String) -> String { s.decomposedStringWithCanonicalMapping }
+        // Android wrote "내신" precomposed; an older iPad version uploaded into a decomposed twin.
+        try put("old", at: root.appendingPathComponent("내신/가.inknote/document.json"), age: 500)
+        try put("same", at: root.appendingPathComponent("내신/가.inknote/keep.ink"), age: 100)
+        let twin = root.appendingPathComponent(nfd("내신"))
+        try put("new!", at: twin.appendingPathComponent(nfd("가.inknote")).appendingPathComponent("document.json"), age: 50)
+        try put("older", at: twin.appendingPathComponent(nfd("가.inknote")).appendingPathComponent("keep.ink"), age: 900)
+        try put("only here", at: twin.appendingPathComponent(nfd("국어")).appendingPathComponent(nfd("정리.pdf")), age: 10)
+        // A folder that exists only decomposed.
+        try put("pdf", at: root.appendingPathComponent(nfd("학원")).appendingPathComponent("c.pdf"), age: 10)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: root.path).count, 3)
+
+        let (engine, lib) = device("A")
+        let report = try await engine.run(options: options)
+        XCTAssertTrue(report.errors.isEmpty, "\(report.errors)")
+
+        let names = try fm.contentsOfDirectory(atPath: root.path).filter { !FileNaming.isIgnored($0) }
+        XCTAssertEqual(names.count, 2, "\(names)")
+        let all = try await nas.listRecursive("/home/Notes")
+        XCTAssertEqual(all.count, 8, "\(all.map(\.path))")   // 내신, 가.inknote + 2 files, 국어, 정리.pdf, 학원, c.pdf
+        for item in all { XCTAssertTrue(RemotePath.isPrecomposed(item.path), item.path) }
+        func text(_ rel: String) throws -> String {
+            String(decoding: try Data(contentsOf: root.appendingPathComponent(rel)), as: UTF8.self)
+        }
+        XCTAssertEqual(try text("내신/가.inknote/document.json"), "new!")   // the newer one stays
+        XCTAssertEqual(try text("내신/가.inknote/keep.ink"), "same")
+        XCTAssertEqual(try text("내신/국어/정리.pdf"), "only here")
+        XCTAssertEqual(try text("학원/c.pdf"), "pdf")
+        // The notebook came down merged.
+        let local = try Data(contentsOf: lib.url(for: "/내신/가.inknote/document.json"))
+        XCTAssertEqual(String(decoding: local, as: UTF8.self), "new!")
+
+        // Nothing left to merge: a second pass is quiet.
+        let second = try await engine.run(options: options)
+        XCTAssertEqual(second.transferred, 0)
+        XCTAssertTrue(second.errors.isEmpty, "\(second.errors)")
+    }
+
     func testOlderStateFileKeepsItsRecords() throws {
         let json = """
         {"version":1,"records":{"/a.txt":{"isDirectory":false,"localSig":"2:1000","remoteSig":"s:2:1","remoteSize":2}},
