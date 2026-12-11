@@ -147,3 +147,38 @@ final class LocalFolderFileSystemTests: XCTestCase {
         XCTAssertTrue(info.writable)
     }
 }
+
+final class HTTPTransportErrorTests: XCTestCase {
+    private func urlError(_ code: Int) -> NSError { NSError(domain: NSURLErrorDomain, code: code) }
+
+    private func mapped(_ code: Int, rejected: String? = nil, pinned: String? = nil) -> RemoteError? {
+        HTTPTransport.map(urlError(code), rejectedFingerprint: rejected, pinned: pinned) as? RemoteError
+    }
+
+    /// HTTPS pointed at a plain-HTTP port (DSM 5000) fails the handshake with no certificate
+    /// seen: that is not a trust problem, and must not tell the user to trust a certificate.
+    func testHandshakeFailureIsNotACertificateError() {
+        XCTAssertEqual(mapped(NSURLErrorSecureConnectionFailed), .secureConnectionFailed)
+        XCTAssertTrue(RemoteError.secureConnectionFailed.stopsSync)
+        XCTAssertFalse(RemoteError.secureConnectionFailed.isTransient)
+        XCTAssertNotEqual(RemoteError.secureConnectionFailed.errorDescription,
+                          RemoteError.untrustedCertificate(fingerprint: nil).errorDescription)
+    }
+
+    func testRefusedCertificateWithoutPinIsUntrusted() {
+        XCTAssertEqual(mapped(NSURLErrorCancelled, rejected: "AA:BB"), .untrustedCertificate(fingerprint: "AA:BB"))
+        XCTAssertEqual(mapped(NSURLErrorSecureConnectionFailed, rejected: "AA:BB"),
+                       .untrustedCertificate(fingerprint: "AA:BB"))
+        XCTAssertEqual(mapped(NSURLErrorServerCertificateUntrusted), .untrustedCertificate(fingerprint: nil))
+    }
+
+    func testRefusedCertificateWithPinIsAChangedCertificate() {
+        XCTAssertEqual(mapped(NSURLErrorCancelled, rejected: "AA:BB", pinned: "CC:DD"),
+                       .certificateChanged(fingerprint: "AA:BB"))
+    }
+
+    func testPlainCancelAndOtherErrors() {
+        XCTAssertEqual(mapped(NSURLErrorCancelled), .cancelled)
+        guard case .network = mapped(NSURLErrorTimedOut) else { return XCTFail("expected .network") }
+    }
+}

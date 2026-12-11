@@ -61,6 +61,9 @@ public enum RemoteError: Error, LocalizedError, Equatable {
     /// TLS certificate not trusted; carries the SHA-256 fingerprint so the user can trust it.
     case untrustedCertificate(fingerprint: String?)
     case certificateChanged(fingerprint: String)
+    /// The TLS handshake itself failed (no certificate was judged): typically HTTPS
+    /// pointed at a plain-HTTP port, or a server with an outdated TLS setup.
+    case secureConnectionFailed
     case twoFactorRequired
     case twoFactorInvalid
     /// DSM error code, with what else DSM said about it (e.g. `{"errors":[…]}`) when it said something.
@@ -82,6 +85,8 @@ public enum RemoteError: Error, LocalizedError, Equatable {
         case .invalidResponse: return "서버 응답을 해석할 수 없습니다."
         case .untrustedCertificate: return "서버 인증서를 신뢰할 수 없습니다. ‘자체 서명 인증서 신뢰’를 켜 주세요."
         case .certificateChanged: return "서버 인증서가 이전과 다릅니다. 보안을 위해 연결을 중단했습니다."
+        case .secureConnectionFailed:
+            return "보안 연결(HTTPS)을 만들 수 없습니다. 포트가 HTTPS용인지 확인하거나(Synology 기본값: HTTPS 5001, HTTP 5000) HTTPS를 꺼 주세요."
         case .twoFactorRequired: return "2단계 인증 코드가 필요합니다."
         case .twoFactorInvalid: return "2단계 인증 코드가 올바르지 않습니다."
         case .synology(let code, let detail): return SynologyClient.message(for: code) + (detail.map { " · \($0)" } ?? "")
@@ -93,8 +98,8 @@ public enum RemoteError: Error, LocalizedError, Equatable {
     /// Errors that make a sync pointless to continue (every other request would fail too).
     public var stopsSync: Bool {
         switch self {
-        case .unauthorized, .untrustedCertificate, .certificateChanged, .twoFactorRequired, .twoFactorInvalid,
-             .insufficientStorage, .cancelled:
+        case .unauthorized, .untrustedCertificate, .certificateChanged, .secureConnectionFailed,
+             .twoFactorRequired, .twoFactorInvalid, .insufficientStorage, .cancelled:
             return true
         default:
             return false

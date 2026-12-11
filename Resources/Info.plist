@@ -82,12 +82,13 @@
         <string>_webdav._tcp</string>
         <string>_webdavs._tcp</string>
     </array>
-    <!-- Home NAS boxes are often reached over plain HTTP on the LAN or a DDNS name.
-         HTTPS is the default in the app; HTTP is only used when the user turns it off. -->
+    <!-- Home NAS boxes are often reached over plain HTTP on the LAN, a DDNS name or a
+         VPN address (Tailscale 100.x). HTTPS is the default in the app; HTTP is only used
+         when the user turns it off.
+         Do not add NSAllowsLocalNetworking here: when that key is present iOS ignores
+         NSAllowsArbitraryLoads, and plain HTTP then works for .local names only. -->
     <key>NSAppTransportSecurity</key>
     <dict>
-        <key>NSAllowsLocalNetworking</key>
-        <true/>
         <key>NSAllowsArbitraryLoads</key>
         <true/>
     </dict>

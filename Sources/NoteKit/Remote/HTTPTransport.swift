@@ -137,16 +137,28 @@ public final class HTTPTransport: NSObject, @unchecked Sendable {
     }
 
     private func map(_ error: Error) -> Error {
+        Self.map(error, rejectedFingerprint: lastRejectedFingerprint, pinned: tls.pinnedSHA256)
+    }
+
+    /// Turns a URLSession error into a `RemoteError`. `rejectedFingerprint` is the certificate
+    /// the trust delegate refused (if it refused one), `pinned` the fingerprint it was held to.
+    static func map(_ error: Error, rejectedFingerprint: String?, pinned: String?) -> Error {
         let ns = error as NSError
         if ns.domain == NSURLErrorDomain {
             switch ns.code {
             case NSURLErrorCancelled:
-                if let fp = lastRejectedFingerprint { return RemoteError.untrustedCertificate(fingerprint: fp) }
-                return RemoteError.cancelled
+                guard let fp = rejectedFingerprint else { return RemoteError.cancelled }
+                // Refused while a certificate was pinned: the server now shows a different one.
+                if pinned != nil { return RemoteError.certificateChanged(fingerprint: fp) }
+                return RemoteError.untrustedCertificate(fingerprint: fp)
             case NSURLErrorServerCertificateUntrusted, NSURLErrorServerCertificateHasUnknownRoot,
-                 NSURLErrorServerCertificateHasBadDate, NSURLErrorServerCertificateNotYetValid,
-                 NSURLErrorSecureConnectionFailed:
-                return RemoteError.untrustedCertificate(fingerprint: lastRejectedFingerprint)
+                 NSURLErrorServerCertificateHasBadDate, NSURLErrorServerCertificateNotYetValid:
+                return RemoteError.untrustedCertificate(fingerprint: rejectedFingerprint)
+            case NSURLErrorSecureConnectionFailed:
+                // The handshake failed before any certificate was judged (HTTPS on an HTTP port,
+                // old TLS): "trust the certificate" would not help, so say what will.
+                if let fp = rejectedFingerprint { return RemoteError.untrustedCertificate(fingerprint: fp) }
+                return RemoteError.secureConnectionFailed
             default:
                 return RemoteError.network(ns.localizedDescription)
             }
