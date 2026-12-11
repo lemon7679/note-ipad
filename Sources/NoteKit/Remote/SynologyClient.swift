@@ -101,7 +101,7 @@ public final class SynologyClient: RemoteFileSystem, @unchecked Sendable {
         req.httpBody = Self.formBody(all)
         let (data, response) = try await transport.data(req)
         guard (200..<300).contains(response.statusCode) else {
-            throw RemoteError.server(status: response.statusCode, message: nil)
+            throw RemoteError.server(status: response.statusCode, message: Self.step(api, method))
         }
         let json = try Self.decodeData(data)
         if let code = json.errorCode {
@@ -298,8 +298,15 @@ public final class SynologyClient: RemoteFileSystem, @unchecked Sendable {
             }
         }
         guard (200..<300).contains(response.statusCode) else {
-            throw RemoteError.server(status: response.statusCode, message: nil)
+            throw RemoteError.server(status: response.statusCode, message: Self.step("SYNO.FileStation.Download", "download"))
         }
+    }
+
+    /// Names the request an HTTP-level failure belongs to ("Upload", "List.getinfo"), so an
+    /// error line says which step the NAS did not answer.
+    static func step(_ api: String, _ method: String) -> String {
+        let name = api.replacingOccurrences(of: "SYNO.FileStation.", with: "").replacingOccurrences(of: "SYNO.API.", with: "")
+        return name.lowercased() == method.lowercased() ? name : "\(name).\(method)"
     }
 
     private static func isJSON(_ response: HTTPURLResponse) -> Bool {
@@ -345,7 +352,7 @@ public final class SynologyClient: RemoteFileSystem, @unchecked Sendable {
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         let (data, response) = try await transport.upload(req, fromFile: bodyURL)
         guard (200..<300).contains(response.statusCode) else {
-            throw RemoteError.server(status: response.statusCode, message: nil)
+            throw RemoteError.server(status: response.statusCode, message: Self.step("SYNO.FileStation.Upload", "upload"))
         }
         let decoded = try Self.decodeData(data)
         if let code = decoded.errorCode {

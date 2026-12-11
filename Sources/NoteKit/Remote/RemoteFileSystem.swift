@@ -80,6 +80,11 @@ public enum RemoteError: Error, LocalizedError, Equatable {
         case .conflict(let p): return "\(p) 상위 폴더가 없습니다."
         case .insufficientStorage: return "NAS 저장 공간이 부족합니다."
         case .server(let status, let message):
+            if isGatewayOutage {
+                // The NAS's web server answered for a service that did not (DSM restarting, updating, overloaded).
+                return "NAS 웹 서비스가 응답하지 않습니다 (\(status)" + (message.map { " · \($0)" } ?? "")
+                    + "). NAS가 바쁘거나 다시 시작하는 중일 수 있습니다."
+            }
             return "서버 오류 (\(status))" + (message.map { ": \($0)" } ?? "")
         case .network(let m): return "네트워크 오류: \(m)"
         case .invalidResponse: return "서버 응답을 해석할 수 없습니다."
@@ -112,6 +117,14 @@ public enum RemoteError: Error, LocalizedError, Equatable {
         case .network, .server: return true
         default: return false
         }
+    }
+
+    /// 502/503/504: the server's front end (DSM's nginx, a reverse proxy) is up but the service
+    /// behind it is not answering. Typical while a NAS restarts its web service, updates a
+    /// package or is overloaded; it passes in seconds to a minute, not in an instant.
+    public var isGatewayOutage: Bool {
+        if case .server(let status, _) = self { return status == 502 || status == 503 || status == 504 }
+        return false
     }
 
     /// Worth retrying right away: dropped connections, server hiccups, a busy NAS.

@@ -114,8 +114,20 @@ public actor SyncEngine {
     /// Folders this pass created on the NAS (nothing in them can be unknown).
     private var freshDirectories: Set<String> = []
 
+    /// Waits between attempts at one action after a dropped connection or a busy answer.
+    private let retryDelays: [TimeInterval]
+    /// Waits while the NAS's web service is not answering (502/503/504): restarts take longer
+    /// than a hiccup. Spent once per outage; see `outageWaited`.
+    private let outageDelays: [TimeInterval]
+    /// The pass already sat through `outageDelays` without the NAS coming back: the actions
+    /// after it are tried once each instead of waiting that long again.
+    private var outageWaited = false
+
     public init(remote: RemoteFileSystem, localRoot: URL, remoteRoot: String, stateURL: URL,
-                deviceName: String = "iPad") {
+                deviceName: String = "iPad", retryDelays: [TimeInterval] = [1, 2],
+                outageDelays: [TimeInterval] = [2, 4, 8, 16]) {
+        self.retryDelays = retryDelays
+        self.outageDelays = outageDelays
         self.remote = remote
         self.localRoot = localRoot
         self.remoteRoot = RemotePath.normalize(remoteRoot)
@@ -427,6 +439,7 @@ public actor SyncEngine {
         }
         verifying = quick
         freshDirectories = []
+        outageWaited = false
         defer { verifying = false }
         let localItems = scanLocal()
 
@@ -458,14 +471,24 @@ public actor SyncEngine {
             do {
                 // Dropped connections and busy-NAS answers are retried a couple of times
                 // (every action is idempotent) before they count as a failure.
-                var attempt = 0
+                // A NAS whose web service is not answering (502/503/504: restarting, updating)
+                // gets more time, once: if it is still away after that, the rest of the pass
+                // does not wait again and the next pass picks up what is left.
+                var attempt = 0, outageAttempt = 0
                 while true {
                     do {
                         try await execute(action, remote: remoteItems, report: &report)
                         break
-                    } catch let error as RemoteError where error.isRetryable && attempt < 2 {
+                    } catch let error as RemoteError where error.isGatewayOutage {
+                        guard !outageWaited, outageAttempt < outageDelays.count else {
+                            outageWaited = true
+                            throw error
+                        }
+                        try await Task.sleep(nanoseconds: UInt64(outageDelays[outageAttempt] * 1_000_000_000))
+                        outageAttempt += 1
+                    } catch let error as RemoteError where error.isRetryable && attempt < retryDelays.count {
+                        try await Task.sleep(nanoseconds: UInt64(retryDelays[attempt] * 1_000_000_000))
                         attempt += 1
-                        try await Task.sleep(nanoseconds: UInt64(attempt) * 1_000_000_000)
                     }
                 }
                 if case .conflictCopy = action { madeCopies = true }

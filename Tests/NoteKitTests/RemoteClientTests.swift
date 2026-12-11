@@ -105,6 +105,19 @@ final class SynologyHelperTests: XCTestCase {
         XCTAssertEqual(item?.signature, "s:1234:1795000000")
     }
 
+    func testGatewayErrorsSayWhatTheyAreAndWhichStep() {
+        XCTAssertEqual(SynologyClient.step("SYNO.FileStation.Upload", "upload"), "Upload")
+        XCTAssertEqual(SynologyClient.step("SYNO.FileStation.List", "getinfo"), "List.getinfo")
+        let outage = RemoteError.server(status: 502, message: "Upload")
+        XCTAssertTrue(outage.isGatewayOutage)
+        XCTAssertTrue(outage.isRetryable)
+        XCTAssertFalse(outage.stopsSync)
+        XCTAssertTrue(outage.localizedDescription.contains("502 · Upload"), outage.localizedDescription)
+        XCTAssertTrue(outage.localizedDescription.contains("응답하지 않습니다"))
+        XCTAssertFalse(RemoteError.server(status: 500, message: nil).isGatewayOutage)
+        XCTAssertEqual(RemoteError.server(status: 500, message: nil).localizedDescription, "서버 오류 (500)")
+    }
+
     func testMultipartPutsFileLast() throws {
         let dir = try TempDir()
         let file = dir.url.appendingPathComponent("a.ink")

@@ -417,6 +417,58 @@ final class SyncEngineTests: XCTestCase {
         XCTAssertNotNil(kept)
     }
 
+    private func notebook(in lib: LibraryFileSystem, title: String) throws {
+        let doc = NotebookDocument(title: title, pageCount: 1)
+        let package = try NotebookPackage.create(in: lib.url(for: "/"), document: doc)
+        try package.writeInk(Data(repeating: 1, count: 100), pageID: doc.pages[0].id)
+    }
+
+    func testGatewayOutageIsWaitedOut() async throws {
+        // The NAS's web service is away for longer than the ordinary retries cover (502).
+        let flaky = FailingUploads(nas, failures: 4, error: .server(status: 502, message: "Upload"))
+        let root = dir.sub("device-A")
+        let engine = SyncEngine(remote: flaky, localRoot: root, remoteRoot: "/home/Notes",
+                                stateURL: dir.url.appendingPathComponent("state-A.json"), deviceName: "A",
+                                retryDelays: [0.01, 0.01], outageDelays: [0.01, 0.01, 0.01, 0.01])
+        try notebook(in: LibraryFileSystem(root: root), title: "국어")
+        let report = try await engine.run(options: options)
+        XCTAssertTrue(report.errors.isEmpty, "\(report.errors)")
+        XCTAssertEqual(report.uploaded, 2)
+        XCTAssertEqual(flaky.attempts, 6)   // 4 refused + 2 files
+    }
+
+    func testLongGatewayOutageIsWaitedForOnlyOncePerPass() async throws {
+        let flaky = FailingUploads(nas, failures: 1000, error: .server(status: 502, message: "Upload"))
+        let root = dir.sub("device-A")
+        let engine = SyncEngine(remote: flaky, localRoot: root, remoteRoot: "/home/Notes",
+                                stateURL: dir.url.appendingPathComponent("state-A.json"), deviceName: "A",
+                                retryDelays: [0.01, 0.01], outageDelays: [0.01, 0.01, 0.01])
+        try notebook(in: LibraryFileSystem(root: root), title: "국어")
+        let report = try await engine.run(options: options)
+        XCTAssertEqual(report.errors.count, 2)
+        XCTAssertEqual(report.uploaded, 0)
+        XCTAssertTrue(report.errors[0].contains("502"), report.errors[0])
+        XCTAssertEqual(flaky.attempts, 4 + 1)   // the first file waits it out, the second is tried once
+
+        // The NAS is back: the next pass uploads what was left.
+        flaky.recover()
+        let second = try await engine.run(options: options)
+        XCTAssertTrue(second.errors.isEmpty, "\(second.errors)")
+        XCTAssertEqual(second.uploaded, 2)
+    }
+
+    func testOrdinaryServerErrorsKeepTheShortRetry() async throws {
+        let flaky = FailingUploads(nas, failures: 1000, error: .server(status: 500, message: nil))
+        let root = dir.sub("device-A")
+        let engine = SyncEngine(remote: flaky, localRoot: root, remoteRoot: "/home/Notes",
+                                stateURL: dir.url.appendingPathComponent("state-A.json"), deviceName: "A",
+                                retryDelays: [0.01, 0.01], outageDelays: [0.01, 0.01, 0.01])
+        try notebook(in: LibraryFileSystem(root: root), title: "국어")
+        let report = try await engine.run(options: options)
+        XCTAssertEqual(report.errors.count, 2)
+        XCTAssertEqual(flaky.attempts, 6)   // three attempts per file
+    }
+
     func testOlderStateFileKeepsItsRecords() throws {
         let json = """
         {"version":1,"records":{"/a.txt":{"isDirectory":false,"localSig":"2:1000","remoteSig":"s:2:1","remoteSize":2}},
@@ -517,6 +569,54 @@ final class CountingFileSystem: RemoteFileSystem, @unchecked Sendable {
 
     func upload(from localURL: URL, to path: String, modified: Date?) async throws -> RemoteItem? {
         try await base.upload(from: localURL, to: path, modified: modified)
+    }
+
+    func createDirectory(_ path: String) async throws { try await base.createDirectory(path) }
+    func delete(_ path: String) async throws { try await base.delete(path) }
+    func move(_ from: String, to: String) async throws { try await base.move(from, to: to) }
+
+    func testConnection(probeWrite: Bool, in folder: String) async throws -> ServerInfo {
+        try await base.testConnection(probeWrite: probeWrite, in: folder)
+    }
+}
+
+/// A NAS whose uploads fail a number of times before they work again.
+final class FailingUploads: RemoteFileSystem, @unchecked Sendable {
+    private let base: RemoteFileSystem
+    private let error: RemoteError
+    private let lock = NSLock()
+    private var remaining: Int
+    private var tried = 0
+
+    init(_ base: RemoteFileSystem, failures: Int, error: RemoteError) {
+        self.base = base
+        self.remaining = failures
+        self.error = error
+    }
+
+    var attempts: Int {
+        lock.lock(); defer { lock.unlock() }
+        return tried
+    }
+
+    func recover() {
+        lock.lock(); remaining = 0; lock.unlock()
+    }
+
+    func list(_ path: String) async throws -> [RemoteItem] { try await base.list(path) }
+    func stat(_ path: String) async throws -> RemoteItem? { try await base.stat(path) }
+    func download(_ path: String, to localURL: URL) async throws { try await base.download(path, to: localURL) }
+
+    func upload(from localURL: URL, to path: String, modified: Date?) async throws -> RemoteItem? {
+        // The change journal is uploaded too; only the library's files count here.
+        let counted = !RemotePath.components(path).contains(where: FileNaming.isIgnored)
+        lock.lock()
+        if counted { tried += 1 }
+        let fail = counted && remaining > 0
+        if fail { remaining -= 1 }
+        lock.unlock()
+        if fail { throw error }
+        return try await base.upload(from: localURL, to: path, modified: modified)
     }
 
     func createDirectory(_ path: String) async throws { try await base.createDirectory(path) }
