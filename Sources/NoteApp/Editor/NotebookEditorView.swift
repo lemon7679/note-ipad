@@ -652,6 +652,7 @@ struct PenSettingsView: View {
                 }
             }
             widthSlider(value: model.tools.penWidth, range: 0.3...10) { model.tools.setWidth($0, at: model.tools.penWidthIndex) }
+            pressureSettings
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Text("글씨 보정").font(NoteTheme.Fonts.body)
@@ -673,6 +674,66 @@ struct PenSettingsView: View {
                 Slider(value: $model.tools.stabilizer, in: 0...60, step: 5)
             }
             Toggle("그리고 멈추면 도형으로", isOn: $model.tools.snapShapes).font(NoteTheme.Fonts.body)
+        }
+    }
+
+    /// 필압: how much the line swells with pressure, per pen kind.
+    private var pressureSettings: some View {
+        let p = model.tools.pressure
+        let width = model.tools.penWidth
+        let isStandard = p == PenPressure.standard(for: model.tools.penKind)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                SectionLabel(text: "필압")
+                Spacer()
+                if !isStandard {
+                    Button("기본값") { model.tools.pressure = .standard(for: model.tools.penKind) }
+                        .font(NoteTheme.Fonts.caption)
+                        .accessibilityLabel("필압 설정을 기본값으로")
+                }
+            }
+            PressurePreview(pressure: p, width: width, color: Color(hex: model.tools.penColor))
+                .frame(height: 44)
+                .accessibilityHidden(true)
+            HStack {
+                Text("약하게").font(NoteTheme.Fonts.caption).foregroundStyle(NoteTheme.textSecondary)
+                Spacer()
+                Text("세게").font(NoteTheme.Fonts.caption).foregroundStyle(NoteTheme.textSecondary)
+            }
+            Toggle("필압으로 굵기 조절", isOn: Binding(get: { p.enabled }, set: { model.tools.pressure.enabled = $0 }))
+                .font(NoteTheme.Fonts.body)
+            if p.enabled {
+                pressureSlider("최소 굵기", detail: pressureDetail(p.minScale, width: width),
+                               value: Binding(get: { p.minScale }, set: { model.tools.pressure.minScale = $0 }),
+                               range: PenPressure.minRange)
+                pressureSlider("최대 굵기", detail: pressureDetail(p.maxScale, width: width),
+                               value: Binding(get: { p.maxScale }, set: { model.tools.pressure.maxScale = $0 }),
+                               range: PenPressure.maxRange)
+                pressureSlider("민감도", detail: "\(Int((p.sensitivity * 100).rounded()))%",
+                               value: Binding(get: { p.sensitivity }, set: { model.tools.pressure.sensitivity = $0 }),
+                               range: 0...1)
+                Text("최소·최대 굵기는 가장 약하게, 가장 세게 눌렀을 때의 굵기입니다. 민감도를 높이면 살짝만 눌러도 굵어지고, 낮추면 꾹 눌러야 굵어집니다.")
+                    .font(NoteTheme.Fonts.caption).foregroundStyle(NoteTheme.textSecondary)
+            } else {
+                Text("필압과 상관없이 일정한 굵기로 씁니다.")
+                    .font(NoteTheme.Fonts.caption).foregroundStyle(NoteTheme.textSecondary)
+            }
+        }
+    }
+
+    private func pressureDetail(_ scale: Double, width: Double) -> String {
+        String(format: "%d%% · %.2fmm", Int((scale * 100).rounded()), width * scale / 72 * 25.4)
+    }
+
+    private func pressureSlider(_ title: String, detail: String, value: Binding<Double>,
+                                range: ClosedRange<Double>) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(title).font(NoteTheme.Fonts.body)
+                Spacer()
+                Text(detail).font(NoteTheme.Fonts.caption).foregroundStyle(NoteTheme.textSecondary)
+            }
+            Slider(value: value, in: range).accessibilityLabel(title).accessibilityValue(detail)
         }
     }
 
@@ -1000,6 +1061,42 @@ struct PaperSheet: View {
                 color = model.currentPage.paper.color
             }
         }
+    }
+}
+/// A sample line pressed harder from left to right, drawn with the current 필압 settings.
+struct PressurePreview: View {
+    let pressure: PenPressure
+    /// Pen width in page points.
+    let width: Double
+    let color: Color
+
+    var body: some View {
+        Canvas { context, size in
+            // Page points are shown magnified so thin pens stay readable; very thick ones are fitted.
+            let thickest = max(width * max(pressure.scale(at: 1), pressure.scale(at: 0)), 0.01)
+            let zoom = min(3.0, Double(size.height) / thickest)
+            let steps = 48
+            let inset = min(CGFloat(thickest * zoom / 2), size.height / 2)
+            let span = max(size.width - inset * 2, 1)
+            var top: [CGPoint] = [], bottom: [CGPoint] = []
+            for i in 0...steps {
+                let t = Double(i) / Double(steps)
+                let half = CGFloat(max(width * pressure.scale(at: t) * zoom / 2, 0.5))
+                let x = inset + span * CGFloat(t)
+                let y = size.height / 2 + CGFloat(sin(t * .pi * 2)) * min(4, size.height / 8)
+                top.append(CGPoint(x: x, y: y - half))
+                bottom.append(CGPoint(x: x, y: y + half))
+            }
+            var path = Path()
+            path.addLines(top + bottom.reversed())
+            path.closeSubpath()
+            let r0 = (bottom[0].y - top[0].y) / 2, r1 = (bottom[steps].y - top[steps].y) / 2
+            path.addEllipse(in: CGRect(x: top[0].x - r0, y: top[0].y, width: r0 * 2, height: r0 * 2))
+            path.addEllipse(in: CGRect(x: top[steps].x - r1, y: top[steps].y, width: r1 * 2, height: r1 * 2))
+            context.fill(path, with: .color(color))
+        }
+        .frame(maxWidth: .infinity)
+        .background(NoteTheme.fieldFill, in: RoundedRectangle(cornerRadius: NoteTheme.Radius.control))
     }
 }
 #endif

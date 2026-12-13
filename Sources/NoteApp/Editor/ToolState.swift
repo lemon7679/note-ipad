@@ -72,6 +72,37 @@ extension InkRGBA {
     }
 }
 
+/// 필압 (pressure) settings of one pen kind.
+struct PenPressure: Codable, Equatable {
+    /// Off = the line keeps one width whatever the pressure.
+    var enabled = true
+    /// Width at the lightest touch, as a multiple of the pen width (0.05…1).
+    var minScale: Double
+    /// Width at the hardest press, as a multiple of the pen width (1…3).
+    var maxScale: Double
+    /// 0…1; 0.5 = neutral, higher = thick with a lighter hand.
+    var sensitivity = 0.5
+
+    static let minRange = 0.05...1.0
+    static let maxRange = 1.0...3.0
+
+    /// The pen's built-in feel (from the engine's presets).
+    static func standard(for kind: BrushKind) -> PenPressure {
+        let d = StrokeBuilder.defaultPressureWidth(for: kind)
+        return PenPressure(minScale: min(max(Double(d.min), minRange.lowerBound), 1),
+                           maxScale: min(max(Double(d.max), 1), maxRange.upperBound))
+    }
+
+    /// Exponent applied to the stylus pressure (the engine uses the same formula).
+    var gamma: Double { pow(3, 1 - 2 * min(max(sensitivity, 0), 1)) }
+
+    /// Width multiplier at a normalized pressure 0…1 (for the preview).
+    func scale(at pressure: Double) -> Double {
+        guard enabled else { return 1 }
+        return minScale + (maxScale - minScale) * pow(min(max(pressure, 0), 1), gamma)
+    }
+}
+
 /// The tool palette, shared by all notebooks (UserDefaults).
 struct ToolState: Codable, Equatable {
     var tool: EditorTool = .pen
@@ -105,6 +136,9 @@ struct ToolState: Codable, Equatable {
 
     /// Colors picked with the custom color picker (most recent first).
     var customColors: [String] = []
+    /// 필압 settings per pen kind; pens not listed use their built-in feel.
+    /// Optional so tool states saved by older versions still decode.
+    var penPressure: [BrushKind: PenPressure]?
 
     var currentPenWidths: [Double] { penWidths[penKind] ?? penKind.defaultWidths }
 
@@ -115,6 +149,20 @@ struct ToolState: Codable, Equatable {
 
     var highlighterWidth: Double {
         highlighterWidths[min(max(highlighterWidthIndex, 0), highlighterWidths.count - 1)]
+    }
+
+    /// 필압 settings of the selected pen.
+    var pressure: PenPressure {
+        get { penPressure?[penKind] ?? .standard(for: penKind) }
+        set {
+            var all = penPressure ?? [:]
+            if newValue == PenPressure.standard(for: penKind) {
+                all.removeValue(forKey: penKind)
+            } else {
+                all[penKind] = newValue
+            }
+            penPressure = all.isEmpty ? nil : all
+        }
     }
 
     var activeColor: String { tool == .highlighter ? highlighterColor : penColor }
@@ -156,6 +204,13 @@ struct ToolState: Codable, Equatable {
             builder.setBrush(penKind, color: InkRGBA(hex: penColor), width: Float(penWidth))
             builder.setSnapOnHold(snapShapes)
             builder.setCorrection(Float(correction))
+            let p = pressure
+            if p.enabled {
+                builder.setPressureWidth(min: Float(p.minScale), max: Float(p.maxScale))
+            } else {
+                builder.setPressureWidth(min: 1, max: 1)
+            }
+            builder.setPressureSensitivity(Float(p.sensitivity))
         }
         builder.setStabilizer(stabilizer > 0 ? .movingAverage : .none, amount: Float(stabilizer))
         builder.setViewScale(viewScale)

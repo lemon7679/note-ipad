@@ -151,6 +151,18 @@ public final class StrokeBuilder {
         ink_builder_set_pressure_curve(raw, c1x, c1y, c2x, c2y)
     }
 
+    /// 필압 굵기 범위: width at the lightest touch / hardest press, as multiples of the pen width.
+    /// Reset by `setBrush`, so call it afterwards.
+    public func setPressureWidth(min: Float, max: Float) { ink_builder_set_pressure_width(raw, min, max) }
+    /// 필압 민감도 0…1 (0.5 = neutral; higher = thick with a lighter hand).
+    public func setPressureSensitivity(_ sensitivity: Float) { ink_builder_set_pressure_sensitivity(raw, sensitivity) }
+    /// The built-in pressure width range of a pen kind.
+    public static func defaultPressureWidth(for kind: BrushKind) -> (min: Float, max: Float) {
+        var lo: Float = 1, hi: Float = 1
+        ink_brush_default_pressure_width(InkBrushKind(rawValue: UInt32(kind.rawValue)), &lo, &hi)
+        return (lo, hi)
+    }
+
     public func setSnapOnHold(_ enabled: Bool) { ink_builder_set_snap_on_hold(raw, enabled) }
     /// View points per page unit (zoom).
     public func setViewScale(_ scale: Float) { ink_builder_set_view_scale(raw, scale) }

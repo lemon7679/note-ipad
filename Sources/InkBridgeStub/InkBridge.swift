@@ -104,6 +104,9 @@ public final class StrokeBuilder {
     public func setOpacity(_ opacity: Float) {}
     public func setStabilizer(_ mode: StabilizerMode, amount: Float) {}
     public func setPressureCurve(_ c1x: Float, _ c1y: Float, _ c2x: Float, _ c2y: Float) {}
+    public func setPressureWidth(min: Float, max: Float) {}
+    public func setPressureSensitivity(_ sensitivity: Float) {}
+    public static func defaultPressureWidth(for kind: BrushKind) -> (min: Float, max: Float) { (1, 1) }
     public func setSnapOnHold(_ enabled: Bool) {}
     public func setViewScale(_ scale: Float) {}
     public func setCorrection(_ strength: Float) {}
