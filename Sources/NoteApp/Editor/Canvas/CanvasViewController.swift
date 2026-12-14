@@ -38,6 +38,9 @@ private struct Selection {
 
 private enum Interaction {
     case idle
+    /// The pencil touches the screen more lightly than the minimum input pressure: the tool
+    /// starts once it presses harder.
+    case waiting(EditorTool)
     case drawing
     case erasing(didErase: Bool)
     case lassoing
@@ -79,6 +82,8 @@ final class CanvasViewController: UIViewController, UIScrollViewDelegate, Canvas
     private var editMenu: UIEditMenuInteraction?
     private let laserLayer = CAShapeLayer()
     private var laserPath = UIBezierPath()
+    /// Where the hovering pencil will land (펜 위치 미리 보기), in `view` coordinates.
+    private let cursorLayer = CAShapeLayer()
     private let haptics = UIImpactFeedbackGenerator(style: .light)
     private var pendingFocus: UUID?
     private var pendingImagePoint: (UUID, CGPoint)?
@@ -128,6 +133,9 @@ final class CanvasViewController: UIViewController, UIScrollViewDelegate, Canvas
         laserLayer.shadowRadius = 6
         laserLayer.shadowOffset = .zero
         view.layer.addSublayer(laserLayer)
+        cursorLayer.lineWidth = 1
+        cursorLayer.isHidden = true
+        view.layer.addSublayer(cursorLayer)
 
         let menu = UIEditMenuInteraction(delegate: self)
         view.addInteraction(menu)
@@ -212,6 +220,7 @@ final class CanvasViewController: UIViewController, UIScrollViewDelegate, Canvas
             pv.textEditingEnabled = tool == .text
         }
         if tool != .lasso { clearSelection() }
+        if !settings.hoverPreview { hideCursor() }
         if settings.pageLayout != layoutMode {
             let index = model.currentPageIndex
             layoutMode = settings.pageLayout
@@ -466,7 +475,7 @@ final class CanvasViewController: UIViewController, UIScrollViewDelegate, Canvas
         let p = pagePoint(t, in: pv)
         var s = PenSample(x: Float(p.x), y: Float(p.y), time: t.timestamp, isPencil: t.type == .pencil)
         if t.type == .pencil {
-            s.pressure = Float(t.force / max(t.maximumPossibleForce, 0.0001))
+            s.pressure = settings.inputPressure(force(t))
             s.altitude = Float(t.altitudeAngle)
             s.azimuth = Float(t.azimuthAngle(in: pv))
             s.expectsPressureUpdate = t.estimatedPropertiesExpectingUpdates.contains(.force)
@@ -476,8 +485,17 @@ final class CanvasViewController: UIViewController, UIScrollViewDelegate, Canvas
         return s
     }
 
+    /// Pencil force as a fraction of its full force (0…1).
+    private func force(_ t: UITouch) -> Double {
+        Double(t.force / max(t.maximumPossibleForce, 0.0001))
+    }
+
     private func feed(_ t: UITouch, _ event: UIEvent?, into pv: PageView) {
-        let coalesced = event?.coalescedTouches(for: t) ?? [t]
+        feed(event?.coalescedTouches(for: t) ?? [t], of: t, event, into: pv)
+    }
+
+    /// Adds `coalesced` (samples of `t`) to the stroke, and the event's predicted touches.
+    private func feed(_ coalesced: [UITouch], of t: UITouch, _ event: UIEvent?, into pv: PageView) {
         let samples = coalesced.map { sample($0, in: pv) }
         for s in samples { strokePoints.append(ScribbleDetector.Point(x: Double(s.x), y: Double(s.y))) }
         builder.add(samples)
@@ -517,28 +535,64 @@ final class CanvasViewController: UIViewController, UIScrollViewDelegate, Canvas
         activePage = pv
         editMenu?.dismissMenu()
         let p = pagePoint(touch, in: pv)
+        hideCursor()
         switch tool {
-        case .pen, .highlighter:
-            interaction = .drawing
-            tools.configure(builder, viewScale: Float(layoutScale * scrollView.zoomScale))
-            builder.setShapeConstraint(false)
-            pv.setLiveMultiply(tool == .highlighter)
-            strokePoints.removeAll(keepingCapacity: true)
-            builder.begin(sample(touch, in: pv))
-            feed(touch, event, into: pv)
-            haptics.prepare()
-        case .eraser:
-            interaction = .erasing(didErase: false)
-            let radius = CGFloat(tools.eraserSize) / 2 / (layoutScale * scrollView.zoomScale)
-            pv.ink.eraseBegin(mode: tools.eraserMode, radius: Float(radius),
-                              highlighterOnly: tools.eraseHighlighterOnly, at: p)
-            pv.showEraser(at: p, diameter: CGFloat(tools.eraserSize) / scrollView.zoomScale)
+        case .pen, .highlighter, .eraser:
+            if touch.type == .pencil, !settings.pressed(force(touch)) {
+                // Too light a touch (최소 입력 압력): nothing is written until the pencil presses harder.
+                interaction = .waiting(tool)
+                showCursor(at: touch.location(in: view), tool: tool)
+            } else {
+                beginInk(tool, at: touch, in: pv)
+                if tool != .eraser { feed(touch, event, into: pv) }
+            }
         case .lasso:
             beginLasso(at: p, in: pv)
         case .text, .image:
             interaction = .tap(start: p)
         case .laser:
             break
+        }
+    }
+
+    /// Starts a pen / highlighter stroke or an erase at `first` (the touch or one of its coalesced samples).
+    private func beginInk(_ tool: EditorTool, at first: UITouch, in pv: PageView) {
+        if tool == .eraser {
+            let p = pagePoint(first, in: pv)
+            interaction = .erasing(didErase: false)
+            let radius = CGFloat(tools.eraserSize) / 2 / (layoutScale * scrollView.zoomScale)
+            pv.ink.eraseBegin(mode: tools.eraserMode, radius: Float(radius),
+                              highlighterOnly: tools.eraseHighlighterOnly, at: p)
+            pv.showEraser(at: p, diameter: CGFloat(tools.eraserSize) / scrollView.zoomScale)
+        } else {
+            interaction = .drawing
+            tools.configure(builder, viewScale: Float(layoutScale * scrollView.zoomScale))
+            builder.setShapeConstraint(false)
+            pv.setLiveMultiply(tool == .highlighter)
+            strokePoints.removeAll(keepingCapacity: true)
+            builder.begin(sample(first, in: pv))
+            haptics.prepare()
+        }
+    }
+
+    /// `.waiting`: starts the tool at the first sample that presses hard enough; until then
+    /// the cursor follows the pencil.
+    private func beginWhenPressed(_ tool: EditorTool, _ touch: UITouch, _ event: UIEvent?, in pv: PageView) {
+        let coalesced = event?.coalescedTouches(for: touch) ?? [touch]
+        guard let start = coalesced.firstIndex(where: { settings.pressed(force($0)) }) else {
+            showCursor(at: touch.location(in: view), tool: tool)
+            return
+        }
+        hideCursor()
+        beginInk(tool, at: coalesced[start], in: pv)
+        let rest = Array(coalesced[(start + 1)...])
+        if tool == .eraser {
+            var erased = false
+            for t in rest where pv.ink.eraseMove(to: pagePoint(t, in: pv)) { erased = true }
+            interaction = .erasing(didErase: erased)
+            pv.showEraser(at: pagePoint(touch, in: pv), diameter: CGFloat(tools.eraserSize) / scrollView.zoomScale)
+        } else {
+            feed(rest, of: touch, event, into: pv)
         }
     }
 
@@ -551,6 +605,8 @@ final class CanvasViewController: UIViewController, UIScrollViewDelegate, Canvas
         }
         guard let pv = activePage else { return }
         switch interaction {
+        case .waiting(let tool):
+            beginWhenPressed(tool, touch, event, in: pv)
         case .drawing:
             feed(touch, event, into: pv)
         case .erasing(let didErase):
@@ -597,6 +653,7 @@ final class CanvasViewController: UIViewController, UIScrollViewDelegate, Canvas
             activeTouch = nil
             activePage = nil
             interaction = .idle
+            hideCursor()
         }
         if case .laser = interaction {
             fadeLaser()
@@ -660,13 +717,14 @@ final class CanvasViewController: UIViewController, UIScrollViewDelegate, Canvas
         activeTouch = nil
         activePage = nil
         interaction = .idle
+        hideCursor()
     }
 
     func estimatedPropertiesUpdated(_ touches: Set<UITouch>) {
         guard case .drawing = interaction, let pv = activePage else { return }
         for t in touches {
             guard let index = t.estimationUpdateIndex else { continue }
-            builder.updateEstimated(id: index.uint64Value, pressure: Float(t.force / max(t.maximumPossibleForce, 0.0001)),
+            builder.updateEstimated(id: index.uint64Value, pressure: settings.inputPressure(force(t)),
                                     altitude: Float(t.altitudeAngle), azimuth: Float(t.azimuthAngle(in: pv)))
         }
     }
@@ -917,7 +975,65 @@ final class CanvasViewController: UIViewController, UIScrollViewDelegate, Canvas
     private var lastPencilPoint: CGPoint?
 
     @objc private func pencilHovered(_ g: UIHoverGestureRecognizer) {
-        if g.state == .began || g.state == .changed { lastPencilPoint = g.location(in: view) }
+        switch g.state {
+        case .began, .changed:
+            let point = g.location(in: view)
+            lastPencilPoint = point
+            if case .idle = interaction, model.toolWheel == nil { showCursor(at: point, tool: tools.tool) }
+        default:
+            // A pencil resting too lightly to write keeps its cursor (see `.waiting`).
+            if case .waiting = interaction { return }
+            hideCursor()
+        }
+    }
+
+    /// 펜 위치 미리 보기: a dot the size of the pen tip (the eraser: its circle) where the pencil will land.
+    private func showCursor(at point: CGPoint, tool: EditorTool) {
+        guard settings.hoverPreview else {
+            hideCursor()
+            return
+        }
+        let k = layoutScale * scrollView.zoomScale   // view points per page unit
+        let diameter: CGFloat
+        let fill: UIColor
+        // A thin ring keeps a light color visible on white paper (and a dark one on black).
+        var ring = UIColor.gray.withAlphaComponent(0.45)
+        switch tool {
+        case .pen:
+            diameter = max(CGFloat(tools.penWidth) * k, 3)
+            fill = UIColor(hex: tools.penColor).withAlphaComponent(0.7)
+        case .highlighter:
+            diameter = max(CGFloat(tools.highlighterWidth) * k, 3)
+            fill = UIColor(hex: tools.highlighterColor).withAlphaComponent(0.45)
+        case .eraser:
+            diameter = CGFloat(tools.eraserSize)
+            fill = UIColor.white.withAlphaComponent(0.4)
+            ring = .darkGray
+        case .laser:
+            diameter = 5
+            fill = UIColor.systemRed.withAlphaComponent(0.8)
+            ring = .clear
+        default:
+            diameter = 5
+            fill = NoteTheme.accentUI.withAlphaComponent(0.7)
+            ring = .clear
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        cursorLayer.path = UIBezierPath(ovalIn: CGRect(x: point.x - diameter / 2, y: point.y - diameter / 2,
+                                                       width: diameter, height: diameter)).cgPath
+        cursorLayer.fillColor = fill.cgColor
+        cursorLayer.strokeColor = ring.cgColor
+        cursorLayer.isHidden = false
+        CATransaction.commit()
+    }
+
+    private func hideCursor() {
+        guard !cursorLayer.isHidden else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        cursorLayer.isHidden = true
+        CATransaction.commit()
     }
 
     private func notePencilTouch(_ touch: UITouch) {
@@ -1021,6 +1137,7 @@ final class CanvasViewController: UIViewController, UIScrollViewDelegate, Canvas
                 return
             }
             guard case .idle = interaction else { return }
+            hideCursor()
             haptics.impactOccurred()
             model.toolWheel = hover ?? lastPencilPoint ?? CGPoint(x: view.bounds.midX, y: view.bounds.midY)
         }

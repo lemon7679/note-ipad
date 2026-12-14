@@ -151,6 +151,12 @@ struct AppSettings: Codable, Equatable {
     var tapGesturesUndo = true
     /// 낙서로 지우기: scribbling back and forth over ink with the pen erases it.
     var scribbleToErase = true
+    /// Show where the pencil will land (a dot the size of the pen tip) while it hovers over the page.
+    var hoverPreview = true
+    /// 최소 입력 압력 0…`maxMinPressure`: the pencil writes only once it presses at least this
+    /// hard (a fraction of its full force; 0 = any touch).
+    var minPressure: Double = 0
+    static let maxMinPressure = 0.5
     /// Pencil double tap (Pencil 2 / Pro).
     var pencilTapAction: PencilButtonAction = .eraserOnce
     /// Pencil Pro squeeze.
@@ -179,6 +185,15 @@ struct AppSettings: Codable, Equatable {
 
     var defaultPageSize: PageSize { defaultLandscape ? defaultSize.size.landscape : defaultSize.size.portrait }
     var defaultPaper: PaperStyle { PaperStyle(template: defaultTemplate, color: defaultPaperColor) }
+
+    /// The pencil presses hard enough to write.
+    func pressed(_ pressure: Double) -> Bool { minPressure <= 0 || pressure >= minPressure }
+
+    /// Pencil pressure with the part under `minPressure` cut off: the threshold becomes 0, a full press stays 1.
+    func inputPressure(_ raw: Double) -> Float {
+        let low = min(max(minPressure, 0), Self.maxMinPressure)
+        return Float(min(max((raw - low) / (1 - low), 0), 1))
+    }
 }
 
 extension AppSettings {
@@ -190,6 +205,9 @@ extension AppSettings {
         pencilOnly = try c.decodeIfPresent(Bool.self, forKey: .pencilOnly) ?? pencilOnly
         tapGesturesUndo = try c.decodeIfPresent(Bool.self, forKey: .tapGesturesUndo) ?? tapGesturesUndo
         scribbleToErase = try c.decodeIfPresent(Bool.self, forKey: .scribbleToErase) ?? scribbleToErase
+        hoverPreview = try c.decodeIfPresent(Bool.self, forKey: .hoverPreview) ?? hoverPreview
+        minPressure = try c.decodeIfPresent(Double.self, forKey: .minPressure) ?? minPressure
+        minPressure = min(max(minPressure, 0), Self.maxMinPressure)
         pencilTapAction = (try? c.decodeIfPresent(PencilButtonAction.self, forKey: .pencilTapAction))
             ?? pencilTapAction
         if pencilTapAction == .holdEraser { pencilTapAction = .eraserOnce }

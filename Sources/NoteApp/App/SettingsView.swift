@@ -15,6 +15,13 @@ struct SettingsView: View {
                     Toggle("Apple Pencil로만 그리기", isOn: $app.settings.pencilOnly)
                     Toggle("두 손가락 탭: 실행 취소 · 세 손가락 탭: 다시 실행", isOn: $app.settings.tapGesturesUndo)
                     Toggle("낙서로 지우기", isOn: $app.settings.scribbleToErase)
+                    Toggle("펜 위치 미리 보기", isOn: $app.settings.hoverPreview)
+                    VStack(alignment: .leading, spacing: 4) {
+                        LabeledContent("최소 입력 압력", value: app.settings.minPressure <= 0
+                            ? "끔" : "\(Int((app.settings.minPressure * 100).rounded()))%")
+                        Slider(value: $app.settings.minPressure, in: 0...AppSettings.maxMinPressure, step: 0.01)
+                            .accessibilityLabel("최소 입력 압력")
+                    }
                     Picker("Pencil 두 번 탭", selection: $app.settings.pencilTapAction) {
                         ForEach(PencilButtonAction.tapActions) { Text($0.label).tag($0) }
                     }
@@ -29,6 +36,8 @@ struct SettingsView: View {
                 } footer: {
                     Text("""
                         낙서로 지우기: 펜으로 글씨 위를 여러 번 왔다 갔다 문지르면 그 아래 필기가 지워집니다.
+                        펜 위치 미리 보기: Apple Pencil을 화면 가까이 띄우면 닿을 자리에 펜 굵기만 한 점(지우개는 지우개 크기의 원)이 보입니다. 호버를 지원하는 iPad에서만 보입니다.
+                        최소 입력 압력: Pencil을 이보다 약하게 대면 써지지 않습니다 (펜 · 형광펜 · 지우개). 살짝 스치기만 해도 점이나 선이 생기면 조금씩 올려 보세요.
                         지우개 (지운 뒤 원래 도구로): 두 번 탭하면 지우개가 되고, 한 번 지우고 펜을 떼면 쓰던 도구로 돌아갑니다. 지우기 전에 다시 두 번 탭하면 취소됩니다.
                         쥐고 있는 동안 지우개: Apple Pencil Pro를 쥐고 있는 동안만 지우개가 되고, 손을 풀면 쓰던 도구로 돌아갑니다.
                         휠 메뉴: 펜 끝에 도구 · 색 · 굵기 · 펜 설정 휠이 열립니다.
