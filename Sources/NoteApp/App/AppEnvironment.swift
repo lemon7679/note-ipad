@@ -153,8 +153,9 @@ struct AppSettings: Codable, Equatable {
     var scribbleToErase = true
     /// Show where the pencil will land (a dot the size of the pen tip) while it hovers over the page.
     var hoverPreview = true
-    /// 최소 입력 압력 0…`maxMinPressure`: the pencil writes only once it presses at least this
-    /// hard (a fraction of its full force; 0 = any touch).
+    /// 최소 입력 압력 0…`maxMinPressure`: the pencil writes only while it presses at least this
+    /// hard (a fraction of its full force; 0 = any touch). A stroke starts once the pressure
+    /// reaches it and ends as soon as the pressure falls under it again (see `holds`).
     var minPressure: Double = 0
     static let maxMinPressure = 0.5
     /// Pencil double tap (Pencil 2 / Pro).
@@ -188,6 +189,12 @@ struct AppSettings: Codable, Equatable {
 
     /// The pencil presses hard enough to write.
     func pressed(_ pressure: Double) -> Bool { minPressure <= 0 || pressure >= minPressure }
+
+    /// The pencil still presses hard enough to keep writing: a stroke that has started ends once
+    /// the pressure falls a little below the threshold it started at (so a pressure hovering
+    /// right at the threshold does not chop the line into dashes).
+    func holds(_ pressure: Double) -> Bool { minPressure <= 0 || pressure >= minPressure * Self.holdRatio }
+    static let holdRatio = 0.8
 
     /// Pencil pressure with the part under `minPressure` cut off: the threshold becomes 0, a full press stays 1.
     func inputPressure(_ raw: Double) -> Float {

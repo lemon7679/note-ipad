@@ -39,8 +39,8 @@ private struct Selection {
 private enum Interaction {
     case idle
     /// The pencil touches the screen more lightly than the minimum input pressure: the tool
-    /// starts once it presses harder.
-    case waiting(EditorTool)
+    /// starts once it presses harder. `didErase`: an erase earlier in this touch changed the page.
+    case waiting(EditorTool, didErase: Bool = false)
     case drawing
     case erasing(didErase: Bool)
     case lassoing
@@ -556,6 +556,9 @@ final class CanvasViewController: UIViewController, UIScrollViewDelegate, Canvas
     }
 
     /// Starts a pen / highlighter stroke or an erase at `first` (the touch or one of its coalesced samples).
+    /// The tool of the stroke being drawn (pen or highlighter).
+    private var inkTool: EditorTool = .pen
+
     private func beginInk(_ tool: EditorTool, at first: UITouch, in pv: PageView) {
         if tool == .eraser {
             let p = pagePoint(first, in: pv)
@@ -566,6 +569,7 @@ final class CanvasViewController: UIViewController, UIScrollViewDelegate, Canvas
             pv.showEraser(at: p, diameter: CGFloat(tools.eraserSize) / scrollView.zoomScale)
         } else {
             interaction = .drawing
+            inkTool = tool
             tools.configure(builder, viewScale: Float(layoutScale * scrollView.zoomScale))
             builder.setShapeConstraint(false)
             pv.setLiveMultiply(tool == .highlighter)
@@ -575,25 +579,64 @@ final class CanvasViewController: UIViewController, UIScrollViewDelegate, Canvas
         }
     }
 
-    /// `.waiting`: starts the tool at the first sample that presses hard enough; until then
-    /// the cursor follows the pencil.
-    private func beginWhenPressed(_ tool: EditorTool, _ touch: UITouch, _ event: UIEvent?, in pv: PageView) {
+    /// 최소 입력 압력 applies to this touch: the pencil writes only while it presses hard enough.
+    private func pressureGated(_ touch: UITouch) -> Bool { touch.type == .pencil && settings.minPressure > 0 }
+
+    /// Runs the touch's new samples through 최소 입력 압력, one after the other: a stroke (or an
+    /// erase) ends at the first sample that is too light and a new one starts at the next sample
+    /// that presses hard enough — so the trail of a lifting pencil is never written. While
+    /// the pencil is too light (`.waiting`) the cursor follows it.
+    private func track(_ touch: UITouch, _ event: UIEvent?, in pv: PageView) {
         let coalesced = event?.coalescedTouches(for: touch) ?? [touch]
-        guard let start = coalesced.firstIndex(where: { settings.pressed(force($0)) }) else {
-            showCursor(at: touch.location(in: view), tool: tool)
-            return
+        var i = 0
+        while i < coalesced.count {
+            switch interaction {
+            case .waiting(let tool, let didErase):
+                guard let start = coalesced[i...].firstIndex(where: { settings.pressed(force($0)) }) else {
+                    showCursor(at: touch.location(in: view), tool: tool)
+                    return
+                }
+                hideCursor()
+                beginInk(tool, at: coalesced[start], in: pv)
+                if tool == .eraser { interaction = .erasing(didErase: didErase) }
+                i = start + 1
+            case .drawing:
+                let end = coalesced[i...].firstIndex(where: { !settings.holds(force($0)) }) ?? coalesced.count
+                // Predicted touches belong to the samples at the end of the event.
+                feed(Array(coalesced[i..<end]), of: touch, end == coalesced.count ? event : nil, into: pv)
+                if end < coalesced.count {
+                    finishStroke(in: pv)
+                    interaction = .waiting(inkTool)
+                }
+                i = end
+            case .erasing(let didErase):
+                let end = coalesced[i...].firstIndex(where: { !settings.holds(force($0)) }) ?? coalesced.count
+                var erased = didErase
+                for t in coalesced[i..<end] where pv.ink.eraseMove(to: pagePoint(t, in: pv)) { erased = true }
+                if end < coalesced.count {
+                    pv.ink.eraseEnd()
+                    pv.invalidate(pv.ink.takeDirty())
+                    pv.showEraser(at: nil, diameter: 0)
+                    interaction = .waiting(.eraser, didErase: erased)
+                } else {
+                    interaction = .erasing(didErase: erased)
+                    pv.showEraser(at: pagePoint(touch, in: pv), diameter: CGFloat(tools.eraserSize) / scrollView.zoomScale)
+                }
+                i = end
+            default:
+                return
+            }
         }
-        hideCursor()
-        beginInk(tool, at: coalesced[start], in: pv)
-        let rest = Array(coalesced[(start + 1)...])
-        if tool == .eraser {
-            var erased = false
-            for t in rest where pv.ink.eraseMove(to: pagePoint(t, in: pv)) { erased = true }
-            interaction = .erasing(didErase: erased)
-            pv.showEraser(at: pagePoint(touch, in: pv), diameter: CGFloat(tools.eraserSize) / scrollView.zoomScale)
-        } else {
-            feed(rest, of: touch, event, into: pv)
-        }
+    }
+
+    /// Ends the stroke being drawn and adds it to the page (unless it was a scribble that erased).
+    private func finishStroke(in pv: PageView) {
+        builder.end()
+        if scratchOut(pv) { return }
+        let id = pv.ink.commit(builder)
+        pv.invalidate(pv.ink.takeDirty())   // new stroke into the tiles first…
+        pv.clearLive()                       // …then drop the overlay: no flicker
+        if id != 0 { model.noteInkEdit(pv.pageID) }
     }
 
     func touchesMoved(_ touches: Set<UITouch>, event: UIEvent?) {
@@ -604,9 +647,18 @@ final class CanvasViewController: UIViewController, UIScrollViewDelegate, Canvas
             return
         }
         guard let pv = activePage else { return }
+        if pressureGated(touch) {
+            switch interaction {
+            case .waiting, .drawing, .erasing:
+                track(touch, event, in: pv)
+                return
+            default:
+                break
+            }
+        }
         switch interaction {
-        case .waiting(let tool):
-            beginWhenPressed(tool, touch, event, in: pv)
+        case .waiting:
+            track(touch, event, in: pv)
         case .drawing:
             feed(touch, event, into: pv)
         case .erasing(let didErase):
@@ -660,15 +712,15 @@ final class CanvasViewController: UIViewController, UIScrollViewDelegate, Canvas
             return
         }
         guard let pv = activePage else { return }
+        let gated = pressureGated(touch)
+        if gated { track(touch, event, in: pv) }   // the last samples may end the stroke early
         switch interaction {
         case .drawing:
-            feed(touch, event, into: pv)
-            builder.end()
-            if scratchOut(pv) { return }
-            let id = pv.ink.commit(builder)
-            pv.invalidate(pv.ink.takeDirty())   // new stroke into the tiles first…
-            pv.clearLive()                       // …then drop the overlay: no flicker
-            if id != 0 { model.noteInkEdit(pv.pageID) }
+            if !gated { feed(touch, event, into: pv) }
+            finishStroke(in: pv)
+        case .waiting(.eraser, let didErase):
+            if didErase { model.noteInkEdit(pv.pageID) }
+            returnFromTemporaryEraser()
         case .erasing(let didErase):
             pv.ink.eraseEnd()
             pv.invalidate(pv.ink.takeDirty())
@@ -699,6 +751,9 @@ final class CanvasViewController: UIViewController, UIScrollViewDelegate, Canvas
             case .drawing:
                 builder.cancel()
                 pv.clearLive()
+            case .waiting(.eraser, let didErase):
+                if didErase { model.noteInkEdit(pv.pageID) }
+                returnFromTemporaryEraser()
             case .erasing(let didErase):
                 pv.ink.eraseEnd()
                 pv.invalidate(pv.ink.takeDirty())
